@@ -1,5 +1,7 @@
 //! Shared domain types (spec §7). Configuration arrives in Task 2.
 
+pub mod config;
+
 /// A content unit as stored in Postgres (spec §5.1). The ingestion
 /// pipeline (B2) fills these; pages (B3) read them.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
