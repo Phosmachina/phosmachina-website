@@ -2,6 +2,7 @@ use crate::state::AppState;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{Html, Response};
+use tower_http::trace::TraceLayer;
 
 pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(pool).await?;
@@ -21,8 +22,9 @@ async fn index() -> Html<&'static str> {
 }
 
 /// Spec decision 16: minify every text/html response when not in dev mode.
-/// Non-HTML responses pass through untouched; a body read failure passes the
-/// original response through rather than failing the request.
+/// Non-HTML responses pass through untouched; if the body cannot be read
+/// (already consumed or oversized), the original headers are kept but the
+/// body is replaced with an empty one rather than failing the request.
 async fn minify_html_mw(State(state): State<AppState>, request: Request, next: Next) -> Response {
     let response = next.run(request).await;
     if !state.minify {
@@ -36,9 +38,11 @@ async fn minify_html_mw(State(state): State<AppState>, request: Request, next: N
     if !is_html {
         return response;
     }
-    let (parts, body) = response.into_parts();
+    let (mut parts, body) = response.into_parts();
     let Ok(bytes) = axum::body::to_bytes(body, 4 * 1024 * 1024).await else {
         // Body already consumed or oversized: nothing we can minify safely.
+        tracing::warn!("html body read failed past minify middleware; serving empty body");
+        parts.headers.remove(axum::http::header::CONTENT_LENGTH);
         return Response::from_parts(parts, axum::body::Body::empty());
     };
     let cfg = minify_html::Cfg {
@@ -46,6 +50,9 @@ async fn minify_html_mw(State(state): State<AppState>, request: Request, next: N
         ..Default::default()
     };
     let minified = minify_html::minify(&bytes, &cfg);
+    // The body length changed: drop any stale content-length so hyper
+    // recomputes it from the new body.
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Response::from_parts(parts, axum::body::Body::from(minified))
 }
 
@@ -57,6 +64,7 @@ pub fn build_router(state: AppState) -> axum::Router {
             state.clone(),
             minify_html_mw,
         ))
+        .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
 

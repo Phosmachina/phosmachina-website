@@ -119,6 +119,7 @@ mod tests {
         let mut map = base_map();
         map.push(("PHOS_BIND", "not-an-addr".into()));
         let err = Config::from_lookup(lookup_from(map)).unwrap_err();
+        assert!(matches!(err, ConfigError::Invalid("PHOS_BIND", _)));
         assert!(err.to_string().contains("PHOS_BIND"));
     }
 
