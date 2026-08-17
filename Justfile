@@ -1,0 +1,33 @@
+set dotenv-load
+
+default:
+    @just --list
+
+# Start backing services (add --profile diagrams for kroki)
+dev-infra *ARGS:
+    docker compose up -d {{ARGS}}
+
+down:
+    docker compose down
+
+# Drop & recreate both DBs, then apply migrations via the app
+db-reset:
+    docker compose exec -T postgres psql -U phos -d postgres \
+        -c "DROP DATABASE IF EXISTS phosmachina_test;" \
+        -c "DROP DATABASE IF EXISTS phosmachina;" \
+        -c "CREATE DATABASE phosmachina;" \
+        -c "CREATE DATABASE phosmachina_test;"
+    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --migrate-only
+
+check:
+    cargo check --workspace
+
+test:
+    cargo test --workspace
+
+# DB-backed integration tests (requires `just dev-infra && just db-reset`)
+test-integration:
+    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo test --workspace -- --ignored
+
+fmt:
+    cargo fmt --all

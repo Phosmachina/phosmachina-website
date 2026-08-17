@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: phos
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: phosmachina
+    ports:
+      - "5432:5432"
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U phos -d phosmachina"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  kroki:
+    image: yuzutech/kroki
+    restart: unless-stopped
+    profiles: ["diagrams"]
+    ports:
+      - "8000:8000"
+    environment:
+      KROKI_LISTEN: "0.0.0.0:8000"
+      KROKI_MERMAID_HOST: kroki-mermaid:8002
+    depends_on:
+      - kroki-mermaid
+
+  kroki-mermaid:
+    image: yuzutech/kroki-mermaid
+    restart: unless-stopped
+    profiles: ["diagrams"]
+    expose:
+      - "8002"
+
+volumes:
+  pg_data:
