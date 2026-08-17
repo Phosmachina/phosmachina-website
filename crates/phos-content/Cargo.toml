@@ -1,0 +1,8 @@
+[package]
+name = "phos-content"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+phos-core = { path = "../phos-core" }
+chrono.workspace = true

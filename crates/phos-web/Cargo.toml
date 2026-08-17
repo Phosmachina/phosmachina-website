@@ -1,0 +1,7 @@
+[package]
+name = "phos-web"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+phos-core = { path = "../phos-core" }
