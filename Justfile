@@ -31,3 +31,11 @@ test-integration:
 
 fmt:
     cargo fmt --all
+
+# Run the server once
+dev-rust:
+    cargo run -p phos-web
+
+# Watch mode (requires: cargo install bacon --locked)
+dev-rust-watch:
+    bacon run -p phos-web

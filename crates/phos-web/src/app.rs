@@ -1,7 +1,7 @@
+use crate::state::AppState;
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::{Html, Response};
-use crate::state::AppState;
 
 pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     sqlx::migrate!("./migrations").run(pool).await?;
@@ -41,7 +41,10 @@ async fn minify_html_mw(State(state): State<AppState>, request: Request, next: N
         // Body already consumed or oversized: nothing we can minify safely.
         return Response::from_parts(parts, axum::body::Body::empty());
     };
-    let cfg = minify_html::Cfg { keep_comments: false, ..Default::default() };
+    let cfg = minify_html::Cfg {
+        keep_comments: false,
+        ..Default::default()
+    };
     let minified = minify_html::minify(&bytes, &cfg);
     Response::from_parts(parts, axum::body::Body::from(minified))
 }
@@ -50,21 +53,29 @@ pub fn build_router(state: AppState) -> axum::Router {
     axum::Router::<AppState>::new()
         .route("/", axum::routing::get(index))
         .route("/healthz", axum::routing::get(healthz))
-        .layer(middleware::from_fn_with_state(state.clone(), minify_html_mw))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            minify_html_mw,
+        ))
         .with_state(state)
 }
 
 #[cfg(test)]
 mod tests {
-    use axum::http::StatusCode;
-    use tower::ServiceExt; // for oneshot
     use super::*;
     use crate::state::AppState;
+    use axum::http::StatusCode;
+    use tower::ServiceExt; // for oneshot
 
     async fn get(path: &str, minify: bool) -> axum::response::Response {
         let state = AppState::new(fake_pool(), minify);
         build_router(state)
-            .oneshot(axum::http::Request::builder().uri(path).body(axum::body::Body::empty()).unwrap())
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri(path)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
             .await
             .unwrap()
     }
@@ -73,7 +84,8 @@ mod tests {
         // Router layout doesn't touch the DB for /healthz and /; tests use a
         // disconnected pool — connecting is not required until DB integration
         // tests (see ignored tests below).
-        sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/phosmachina_test").unwrap()
+        sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/phosmachina_test")
+            .unwrap()
     }
 
     #[tokio::test]
@@ -88,7 +100,9 @@ mod tests {
     async fn root_serves_pretty_html_in_dev_mode() {
         let res = get("/", false).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("Phosmachina"));
         assert!(html.contains("NOT a design"));
@@ -99,13 +113,19 @@ mod tests {
     async fn root_serves_minified_html_when_enabled() {
         let pretty = {
             let res = get("/", false).await;
-            std::str::from_utf8(&axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap())
-                .unwrap()
-                .to_string()
+            std::str::from_utf8(
+                &axum::body::to_bytes(res.into_body(), 64 * 1024)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap()
+            .to_string()
         };
         let res = get("/", true).await;
         assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 64 * 1024).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+            .await
+            .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
         assert!(html.contains("Phosmachina"));
         assert!(!html.contains("<!--")); // comments stripped (spec decision 16)
@@ -118,7 +138,10 @@ mod tests {
         let url = std::env::var("DATABASE_URL").unwrap();
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         crate::app::migrate(&pool).await.unwrap();
-        let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM units").fetch_one(&pool).await.unwrap();
+        let row: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM units")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert_eq!(row.0, 0);
     }
 }

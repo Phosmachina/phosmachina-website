@@ -32,8 +32,7 @@ impl Config {
     /// `CONTENT_DIR` (content), `MEDIA_DIR` (media), `KROKI_URL`
     /// (http://localhost:8000), `PHOS_BIND` (127.0.0.1:3000), `PHOS_DEV` (0).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
-        let database_url =
-            lookup("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
+        let database_url = lookup("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
         let bind = match lookup("PHOS_BIND") {
             Some(raw) => raw
                 .parse()
@@ -50,8 +49,7 @@ impl Config {
             media_dir: lookup("MEDIA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("media")),
-            kroki_url: lookup("KROKI_URL")
-                .unwrap_or_else(|| "http://localhost:8000".into()),
+            kroki_url: lookup("KROKI_URL").unwrap_or_else(|| "http://localhost:8000".into()),
             bind,
             dev: lookup("PHOS_DEV").map(|v| v == "1").unwrap_or(false),
             static_origin: lookup("STATIC_ORIGIN"),
@@ -70,21 +68,23 @@ mod tests {
     use super::*;
 
     fn base_map() -> Vec<(&'static str, String)> {
-        vec![("DATABASE_URL", "postgres://phos:password@localhost:5432/phosmachina".into())]
+        vec![(
+            "DATABASE_URL",
+            "postgres://phos:password@localhost:5432/phosmachina".into(),
+        )]
     }
 
     fn lookup_from(map: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
-        move |key| {
-            map.iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, v)| v.clone())
-        }
+        move |key| map.iter().find(|(k, _)| *k == key).map(|(_, v)| v.clone())
     }
 
     #[test]
     fn defaults_are_applied_for_optional_vars() {
         let cfg = Config::from_lookup(lookup_from(base_map())).unwrap();
-        assert_eq!(cfg.database_url, "postgres://phos:password@localhost:5432/phosmachina");
+        assert_eq!(
+            cfg.database_url,
+            "postgres://phos:password@localhost:5432/phosmachina"
+        );
         assert_eq!(cfg.content_dir, PathBuf::from("content"));
         assert_eq!(cfg.media_dir, PathBuf::from("media"));
         assert_eq!(cfg.kroki_url, "http://localhost:8000");
@@ -134,7 +134,10 @@ mod tests {
         let mut map = base_map();
         map.push(("STATIC_ORIGIN", "http://static.localhost:3000".into()));
         let cfg = Config::from_lookup(lookup_from(map)).unwrap();
-        assert_eq!(cfg.static_origin.as_deref(), Some("http://static.localhost:3000"));
+        assert_eq!(
+            cfg.static_origin.as_deref(),
+            Some("http://static.localhost:3000")
+        );
         assert_eq!(cfg.asset_base(), "http://static.localhost:3000");
     }
 }
