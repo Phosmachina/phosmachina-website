@@ -5,3 +5,13 @@ edition.workspace = true
 
 [dependencies]
 phos-core = { path = "../phos-core" }
+axum = "0.8"
+tokio.workspace = true
+tower = "0.5"
+tower-http = { version = "0.6", features = ["trace"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "migrate", "macros", "chrono"] }
+minify-html = "0.18"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow = "1"
+serde.workspace = true
