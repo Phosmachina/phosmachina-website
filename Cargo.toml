@@ -19,3 +19,4 @@ sha2 = "0.10"
 hex = "0.4"
 pulldown-cmark = "0.13"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "chrono"] }

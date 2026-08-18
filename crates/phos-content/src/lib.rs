@@ -4,6 +4,7 @@ pub mod front_matter;
 pub mod kroki;
 pub mod markdown;
 pub mod scan;
+pub mod store;
 
 #[cfg(test)]
 mod tests {

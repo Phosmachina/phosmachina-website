@@ -18,6 +18,7 @@ db-reset:
         -c "CREATE DATABASE phosmachina;" \
         -c "CREATE DATABASE phosmachina_test;"
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --migrate-only
+    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo run -q -p phos-web -- --migrate-only
 
 check:
     cargo check --workspace
@@ -27,7 +28,7 @@ test:
 
 # DB-backed integration tests (requires `just dev-infra && just db-reset`)
 test-integration:
-    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo test --workspace -- --ignored
+    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo test --workspace -- --ignored --test-threads=1
 
 fmt:
     cargo fmt --all

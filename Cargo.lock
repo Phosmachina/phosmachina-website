@@ -1964,6 +1964,7 @@ dependencies = [
  "pulldown-cmark",
  "serde",
  "sha2",
+ "sqlx",
  "tempfile",
  "thiserror",
  "tokio",
