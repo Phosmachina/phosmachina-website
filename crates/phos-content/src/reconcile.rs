@@ -1,6 +1,6 @@
 use crate::front_matter::split_front_matter;
 use crate::kroki::DiagramRenderer;
-use crate::markdown::{render, RenderCtx};
+use crate::markdown::{RenderCtx, render};
 use crate::scan::scan;
 use crate::store::{self, UnitToStore};
 use std::path::Path;
@@ -28,7 +28,10 @@ pub async fn reconcile(
     let stored = store::load_unit_hashes(pool).await?;
     let degraded = store::units_with_missing_diagrams(pool).await?;
     let known_diagrams = store::load_diagram_hashes(pool).await?;
-    let mut report = ReconcileReport { scanned: scanned_units.len(), ..Default::default() };
+    let mut report = ReconcileReport {
+        scanned: scanned_units.len(),
+        ..Default::default()
+    };
     let mut live: Vec<String> = Vec::with_capacity(scanned_units.len());
 
     for su in &scanned_units {
@@ -102,16 +105,29 @@ mod tests {
     async fn pool() -> sqlx::PgPool {
         let url = std::env::var("DATABASE_URL").expect("run via `just test-integration`");
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
-        sqlx::query("DELETE FROM unit_diagrams").execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM units").execute(&pool).await.unwrap();
-        sqlx::query("DELETE FROM diagrams").execute(&pool).await.unwrap();
+        sqlx::query("DELETE FROM unit_diagrams")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM units")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM diagrams")
+            .execute(&pool)
+            .await
+            .unwrap();
         pool
     }
 
     fn write_unit(root: &TempDir, slug: &str, lang: &str, mermaid: bool) {
         let dir = root.path().join("blog").join(slug);
         fs::create_dir_all(&dir).unwrap();
-        let diagram = if mermaid { "\n```mermaid\ngraph TD\n  A --> B\n```\n" } else { "" };
+        let diagram = if mermaid {
+            "\n```mermaid\ngraph TD\n  A --> B\n```\n"
+        } else {
+            ""
+        };
         fs::write(
             dir.join("index.md"),
             format!("+++\ntitle = \"Post {slug}\"\nlang = \"{lang}\"\ndate = 2026-08-17\n+++\n\n# {slug}\n{diagram}\n"),
@@ -119,7 +135,11 @@ mod tests {
     }
 
     async fn count(pool: &sqlx::PgPool, what: &str) -> i64 {
-        let sql = match what { "units" => "SELECT COUNT(*) FROM units", "diagrams" => "SELECT COUNT(*) FROM diagrams", _ => panic!() };
+        let sql = match what {
+            "units" => "SELECT COUNT(*) FROM units",
+            "diagrams" => "SELECT COUNT(*) FROM diagrams",
+            _ => panic!(),
+        };
         let (n,) = sqlx::query_as(sql).fetch_one(pool).await.unwrap();
         n
     }
@@ -131,8 +151,25 @@ mod tests {
         let root = TempDir::new().unwrap();
         write_unit(&root, "alpha", "fr", false);
         write_unit(&root, "beta", "en", true);
-        let report = reconcile(&pool, root.path(), &crate::kroki::test_helpers::StubRenderer, "").await.unwrap();
-        assert_eq!(report, ReconcileReport { scanned: 2, unchanged: 0, upserted: 2, swept: 0, diagrams_rendered: 1, failed: vec![] });
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            report,
+            ReconcileReport {
+                scanned: 2,
+                unchanged: 0,
+                upserted: 2,
+                swept: 0,
+                diagrams_rendered: 1,
+                failed: vec![]
+            }
+        );
         assert_eq!(count(&pool, "units").await, 2);
         assert_eq!(count(&pool, "diagrams").await, 1);
     }
@@ -144,14 +181,21 @@ mod tests {
         let root = TempDir::new().unwrap();
         write_unit(&root, "alpha", "fr", true);
         let calls = AtomicUsize::new(0);
-        let counting = FnRenderer(|src| { calls.fetch_add(1, Ordering::SeqCst); Ok(format!("<svg>{src}</svg>")) });
+        let counting = FnRenderer(|src| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("<svg>{src}</svg>"))
+        });
         reconcile(&pool, root.path(), &counting, "").await.unwrap();
         let after_first = calls.load(Ordering::SeqCst);
         let report = reconcile(&pool, root.path(), &counting, "").await.unwrap();
         assert_eq!(after_first, 1);
         assert_eq!(report.unchanged, 1);
         assert_eq!(report.upserted, 0);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "unchanged unit must not re-render");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "unchanged unit must not re-render"
+        );
     }
 
     #[tokio::test]
@@ -163,12 +207,18 @@ mod tests {
         let failing = FnRenderer(|_| Err(crate::kroki::DiagramError::Transport("down".into())));
         let r1 = reconcile(&pool, root.path(), &failing, "").await.unwrap();
         assert_eq!(r1.diagrams_rendered, 0);
-        let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units").fetch_one(&pool).await.unwrap();
+        let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
         assert!(html.0.contains("<pre>"), "degraded: {}", html.0);
         // renderer recovers — retry must trigger via missing-diagram detection
         let ok = FnRenderer(|_| Ok("<svg>fixed</svg>".into()));
         let r2 = reconcile(&pool, root.path(), &ok, "").await.unwrap();
-        assert_eq!(r2.upserted, 1, "degraded unit must be reprocessed despite matching hash");
+        assert_eq!(
+            r2.upserted, 1,
+            "degraded unit must be reprocessed despite matching hash"
+        );
         assert_eq!(r2.diagrams_rendered, 1);
         assert_eq!(count(&pool, "diagrams").await, 1);
     }
@@ -180,9 +230,23 @@ mod tests {
         let root = TempDir::new().unwrap();
         write_unit(&root, "alpha", "fr", true);
         write_unit(&root, "beta", "fr", false);
-        reconcile(&pool, root.path(), &crate::kroki::test_helpers::StubRenderer, "").await.unwrap();
+        reconcile(
+            &pool,
+            root.path(),
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap();
         fs::remove_dir_all(root.path().join("blog").join("alpha")).unwrap();
-        let report = reconcile(&pool, root.path(), &crate::kroki::test_helpers::StubRenderer, "").await.unwrap();
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(report.swept, 1);
         assert_eq!(count(&pool, "units").await, 1);
         assert_eq!(count(&pool, "diagrams").await, 0, "orphan diagram GC'd");
@@ -197,7 +261,14 @@ mod tests {
         let bad_dir = root.path().join("blog").join("bad");
         fs::create_dir_all(&bad_dir).unwrap();
         fs::write(bad_dir.join("index.md"), "no front-matter here\n").unwrap();
-        let report = reconcile(&pool, root.path(), &crate::kroki::test_helpers::StubRenderer, "").await.unwrap();
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(report.upserted, 1);
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, "blog/bad/index.md");

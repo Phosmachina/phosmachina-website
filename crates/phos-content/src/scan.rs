@@ -72,11 +72,17 @@ pub fn scan(root: &Path) -> std::io::Result<Vec<ScannedUnit>> {
             Err(_) => continue,
         };
         let mut comps = rel.components();
-        let (Some(kind_dir), Some(slug), Some(_index)) = (comps.next(), comps.next(), comps.next()) else {
+        let (Some(kind_dir), Some(slug), Some(_index)) = (comps.next(), comps.next(), comps.next())
+        else {
             continue;
         };
-        let (kind_dir, slug) = (kind_dir.as_os_str().to_string_lossy(), slug.as_os_str().to_string_lossy());
-        let Some(kind) = kind_from_dir(&kind_dir) else { continue };
+        let (kind_dir, slug) = (
+            kind_dir.as_os_str().to_string_lossy(),
+            slug.as_os_str().to_string_lossy(),
+        );
+        let Some(kind) = kind_from_dir(&kind_dir) else {
+            continue;
+        };
         let dir = root.join(kind_dir.as_ref()).join(slug.as_ref());
         units.push(ScannedUnit {
             source_path: format!("{kind_dir}/{slug}/index.md"),
@@ -99,7 +105,11 @@ mod tests {
     fn unit(root: &TempDir, kind: &str, slug: &str, front: &str) {
         let dir = root.path().join(kind).join(slug);
         fs::create_dir_all(dir.join("assets")).unwrap();
-        fs::write(dir.join("index.md"), format!("{front}\n+++\n\nBody {slug}.\n")).unwrap();
+        fs::write(
+            dir.join("index.md"),
+            format!("{front}\n+++\n\nBody {slug}.\n"),
+        )
+        .unwrap();
         fs::write(dir.join("assets").join("pic.png"), b"png-bytes").unwrap();
     }
 
@@ -115,7 +125,14 @@ mod tests {
         unit(&root, "blog", "alpha", &front("fr"));
         let found = scan(root.path()).unwrap();
         let paths: Vec<&str> = found.iter().map(|u| u.source_path.as_str()).collect();
-        assert_eq!(paths, ["art/mid/index.md", "blog/alpha/index.md", "docs/zeta/index.md"]);
+        assert_eq!(
+            paths,
+            [
+                "art/mid/index.md",
+                "blog/alpha/index.md",
+                "docs/zeta/index.md"
+            ]
+        );
         assert_eq!(found[1].kind, UnitKind::Blog);
         assert_eq!(found[1].slug, "alpha");
     }
@@ -138,7 +155,15 @@ mod tests {
         let root = TempDir::new().unwrap();
         unit(&root, "blog", "a", &front("fr"));
         let h1 = scan(root.path()).unwrap()[0].unit_hash.clone();
-        fs::write(root.path().join("blog").join("a").join("assets").join("pic.png"), b"OTHER").unwrap();
+        fs::write(
+            root.path()
+                .join("blog")
+                .join("a")
+                .join("assets")
+                .join("pic.png"),
+            b"OTHER",
+        )
+        .unwrap();
         let h2 = scan(root.path()).unwrap()[0].unit_hash.clone();
         assert_ne!(h1, h2);
     }
@@ -150,11 +175,46 @@ mod tests {
         unit(&a, "blog", "same", &front("fr"));
         unit(&b, "blog", "same", &front("fr"));
         // different creation order of a second asset file
-        fs::write(a.path().join("blog").join("same").join("assets").join("b.png"), b"1").unwrap();
-        fs::write(b.path().join("blog").join("same").join("assets").join("a2.png"), b"1").unwrap();
-        fs::write(a.path().join("blog").join("same").join("assets").join("a2.png"), b"1").unwrap();
-        fs::write(b.path().join("blog").join("same").join("assets").join("b.png"), b"1").unwrap();
-        assert_eq!(scan(a.path()).unwrap()[0].unit_hash, scan(b.path()).unwrap()[0].unit_hash);
+        fs::write(
+            a.path()
+                .join("blog")
+                .join("same")
+                .join("assets")
+                .join("b.png"),
+            b"1",
+        )
+        .unwrap();
+        fs::write(
+            b.path()
+                .join("blog")
+                .join("same")
+                .join("assets")
+                .join("a2.png"),
+            b"1",
+        )
+        .unwrap();
+        fs::write(
+            a.path()
+                .join("blog")
+                .join("same")
+                .join("assets")
+                .join("a2.png"),
+            b"1",
+        )
+        .unwrap();
+        fs::write(
+            b.path()
+                .join("blog")
+                .join("same")
+                .join("assets")
+                .join("b.png"),
+            b"1",
+        )
+        .unwrap();
+        assert_eq!(
+            scan(a.path()).unwrap()[0].unit_hash,
+            scan(b.path()).unwrap()[0].unit_hash
+        );
     }
 
     #[test]

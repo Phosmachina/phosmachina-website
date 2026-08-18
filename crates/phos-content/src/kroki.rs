@@ -79,7 +79,13 @@ mod kroki_tests {
     #[ignore = "requires `just dev-infra --profile diagrams`"]
     async fn live_kroki_renders_mermaid_svg() {
         let r = KrokiRenderer::new("http://localhost:8000");
-        let svg = r.render("graph TD\n  A --> B\n").expect("kroki up? just dev-infra --profile diagrams");
-        assert!(svg.trim_start().starts_with("<svg"), "got: {}", &svg[..svg.len().min(80)]);
+        let svg = r
+            .render("graph TD\n  A --> B\n")
+            .expect("kroki up? just dev-infra --profile diagrams");
+        assert!(
+            svg.trim_start().starts_with("<svg"),
+            "got: {}",
+            &svg[..svg.len().min(80)]
+        );
     }
 }

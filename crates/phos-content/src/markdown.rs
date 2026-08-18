@@ -1,6 +1,6 @@
 use crate::kroki::DiagramRenderer;
 use crate::scan::sha256_hex;
-use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
 use std::fmt::Write as _;
 
 /// Per-render context: where assets live, how diagrams render, and which
@@ -29,14 +29,21 @@ pub struct Rendered {
 
 impl Rendered {
     pub fn svg_pairs(&self) -> Vec<(String, String)> {
-        self.diagrams.iter().map(|d| (d.hash.clone(), d.svg.clone())).collect()
+        self.diagrams
+            .iter()
+            .map(|d| (d.hash.clone(), d.svg.clone()))
+            .collect()
     }
 }
 
 /// Local asset links (images only in B2) → `{asset_base}/c/{kind}/{slug}/{rel}`
 /// (decision D18). Absolute, fragment, and URL-qualified dests pass through.
 fn rewrite_image_dest(dest: &str, ctx: &RenderCtx<'_>) -> String {
-    if dest.contains("://") || dest.starts_with('/') || dest.starts_with('#') || dest.starts_with("mailto:") {
+    if dest.contains("://")
+        || dest.starts_with('/')
+        || dest.starts_with('#')
+        || dest.starts_with("mailto:")
+    {
         return dest.to_string();
     }
     let rel = dest.strip_prefix("./").unwrap_or(dest);
@@ -69,18 +76,30 @@ fn render_diagram(source: &str, ctx: &RenderCtx<'_>, out: &mut Rendered) -> Stri
     out.attempted_hashes.push(hash.clone());
     if ctx.known_hashes.contains(&hash) {
         let mut tag = String::new();
-        let _ = write!(tag, r#"<img src="{}/assets/diagrams/{}.svg" alt="diagram">"#, ctx.asset_base, hash);
+        let _ = write!(
+            tag,
+            r#"<img src="{}/assets/diagrams/{}.svg" alt="diagram">"#,
+            ctx.asset_base, hash
+        );
         return tag;
     }
     match ctx.renderer.render(source) {
         Ok(svg) => {
-            out.diagrams.push(RenderedDiagram { hash: hash.clone(), svg });
+            out.diagrams.push(RenderedDiagram {
+                hash: hash.clone(),
+                svg,
+            });
             let mut tag = String::new();
-            let _ = write!(tag, r#"<img src="{}/assets/diagrams/{}.svg" alt="diagram">"#, ctx.asset_base, hash);
+            let _ = write!(
+                tag,
+                r#"<img src="{}/assets/diagrams/{}.svg" alt="diagram">"#,
+                ctx.asset_base, hash
+            );
             tag
         }
         Err(e) => {
-            out.warnings.push(format!("diagram {hash} degraded to pre: {e}"));
+            out.warnings
+                .push(format!("diagram {hash} degraded to pre: {e}"));
             format!("<pre><code>{}</code></pre>", escape_html(source))
         }
     }
@@ -103,18 +122,32 @@ pub fn render(body: &str, ctx: &RenderCtx<'_>) -> Rendered {
     let mut code_text = String::new();
     for ev in Parser::new_ext(body, opts) {
         match ev {
-            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang))) if lang.as_ref() == "mermaid" => {
+            Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang)))
+                if lang.as_ref() == "mermaid" =>
+            {
                 in_mermaid = true;
                 code_text.clear();
             }
             Event::Text(t) if in_mermaid => code_text.push_str(&t),
             Event::End(TagEnd::CodeBlock) if in_mermaid => {
                 in_mermaid = false;
-                events.push(Event::Html(render_diagram(&code_text, ctx, &mut out).into()));
+                events.push(Event::Html(
+                    render_diagram(&code_text, ctx, &mut out).into(),
+                ));
             }
-            Event::Start(Tag::Image { link_type, dest_url, title, id }) => {
+            Event::Start(Tag::Image {
+                link_type,
+                dest_url,
+                title,
+                id,
+            }) => {
                 let dest_url = rewrite_image_dest(&dest_url, ctx).into();
-                events.push(Event::Start(Tag::Image { link_type, dest_url, title, id }));
+                events.push(Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    title,
+                    id,
+                }));
             }
             other if !in_mermaid => events.push(other),
             _ => {}
@@ -133,7 +166,13 @@ mod tests {
     use std::collections::HashSet;
 
     fn ctx<'a>(asset_base: &'a str) -> RenderCtx<'a> {
-        RenderCtx { asset_base, kind: "blog", slug: "hello", renderer: &StubRenderer, known_hashes: HashSet::new() }
+        RenderCtx {
+            asset_base,
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: HashSet::new(),
+        }
     }
 
     #[test]
@@ -152,17 +191,29 @@ mod tests {
 
     #[test]
     fn rewrites_local_image_links_with_static_origin() {
-        let out = render("![alt](assets/pic.png)\n", &ctx("http://static.localhost:3000"));
-        assert!(out.html.contains(r#"src="http://static.localhost:3000/c/blog/hello/assets/pic.png""#));
+        let out = render(
+            "![alt](assets/pic.png)\n",
+            &ctx("http://static.localhost:3000"),
+        );
+        assert!(
+            out.html
+                .contains(r#"src="http://static.localhost:3000/c/blog/hello/assets/pic.png""#)
+        );
     }
 
     #[test]
     fn leaves_external_and_absolute_links_alone() {
-        let out = render("![a](https://x.test/i.png) ![b](/abs/i.png) ![c](#frag)\n[text](./page)\n", &ctx(""));
+        let out = render(
+            "![a](https://x.test/i.png) ![b](/abs/i.png) ![c](#frag)\n[text](./page)\n",
+            &ctx(""),
+        );
         assert!(out.html.contains("https://x.test/i.png"));
         assert!(out.html.contains("/abs/i.png"));
         assert!(out.html.contains("#frag"));
-        assert!(out.html.contains("./page"), "text links are NOT rewritten in B2");
+        assert!(
+            out.html.contains("./page"),
+            "text links are NOT rewritten in B2"
+        );
     }
 
     #[test]
@@ -170,7 +221,12 @@ mod tests {
         let src = "graph TD\n  A --> B\n";
         let out = render(&format!("```mermaid\n{src}```\n"), &ctx(""));
         let hash = sha256_hex(src.as_bytes());
-        assert!(out.html.contains(&format!(r#"src="/assets/diagrams/{hash}.svg""#)), "html: {}", out.html);
+        assert!(
+            out.html
+                .contains(&format!(r#"src="/assets/diagrams/{hash}.svg""#)),
+            "html: {}",
+            out.html
+        );
         assert_eq!(out.attempted_hashes, vec![hash.clone()]);
         assert_eq!(out.diagrams.len(), 1);
         assert_eq!(out.diagrams[0].hash, hash);
@@ -184,21 +240,41 @@ mod tests {
         use crate::kroki::test_helpers::FnRenderer;
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = AtomicUsize::new(0);
-        let renderer = FnRenderer(|src| { calls.fetch_add(1, Ordering::SeqCst); Ok(format!("<svg>{src}</svg>")) });
+        let renderer = FnRenderer(|src| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(format!("<svg>{src}</svg>"))
+        });
         let src = "graph TD\n  A --> B\n";
         let hash = crate::scan::sha256_hex(src.as_bytes());
-        let ctx2 = RenderCtx { asset_base: "", kind: "blog", slug: "hello", renderer: &renderer, known_hashes: [hash.clone()].into() };
+        let ctx2 = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &renderer,
+            known_hashes: [hash.clone()].into(),
+        };
         let out = render(&format!("```mermaid\n{src}```\n"), &ctx2);
         assert!(out.html.contains(&format!("/assets/diagrams/{hash}.svg")));
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "known hash must not hit the renderer (spec 5.1)");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "known hash must not hit the renderer (spec 5.1)"
+        );
         assert_eq!(out.diagrams.len(), 0, "nothing new to store");
         assert_eq!(out.attempted_hashes, vec![hash]);
     }
 
     #[test]
     fn failed_mermaid_degrades_to_pre_with_warning() {
-        let renderer = crate::kroki::test_helpers::FnRenderer(|_| Err(DiagramError::Transport("down".into())));
-        let ctx2 = RenderCtx { asset_base: "", kind: "blog", slug: "s", renderer: &renderer, known_hashes: Default::default() };
+        let renderer =
+            crate::kroki::test_helpers::FnRenderer(|_| Err(DiagramError::Transport("down".into())));
+        let ctx2 = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "s",
+            renderer: &renderer,
+            known_hashes: Default::default(),
+        };
         let out = render("```mermaid\ngraph TD\n  A --> B\n```\n", &ctx2);
         assert!(out.html.contains("<pre>"), "html: {}", out.html);
         assert!(out.html.contains("A --&gt; B"), "source is escaped");

@@ -33,13 +33,20 @@ pub enum Lang {
 
 impl UnitKind {
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Blog => "blog", Self::Docs => "docs", Self::Art => "art" }
+        match self {
+            Self::Blog => "blog",
+            Self::Docs => "docs",
+            Self::Art => "art",
+        }
     }
 }
 
 impl Lang {
     pub fn as_str(&self) -> &'static str {
-        match self { Self::Fr => "fr", Self::En => "en" }
+        match self {
+            Self::Fr => "fr",
+            Self::En => "en",
+        }
     }
 }
 
