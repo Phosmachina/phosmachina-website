@@ -24,7 +24,8 @@ services:
       - "8000:8000"
     environment:
       KROKI_LISTEN: "0.0.0.0:8000"
-      KROKI_MERMAID_HOST: kroki-mermaid:8002
+      KROKI_MERMAID_HOST: kroki-mermaid
+      KROKI_MERMAID_PORT: "8002"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://localhost:8000/health"]
       interval: 5s
