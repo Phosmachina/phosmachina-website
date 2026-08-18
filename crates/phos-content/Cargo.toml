@@ -6,3 +6,6 @@ edition.workspace = true
 [dependencies]
 phos-core = { path = "../phos-core" }
 chrono.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+toml.workspace = true

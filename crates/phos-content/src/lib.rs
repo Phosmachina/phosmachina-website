@@ -1,5 +1,7 @@
 //! Content ingestion pipeline (spec §5.1). Implemented in plan B2.
 
+pub mod front_matter;
+
 #[cfg(test)]
 mod tests {
     #[test]
