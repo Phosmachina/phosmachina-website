@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 phos-core = { path = "../phos-core" }
+anyhow.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
@@ -15,6 +16,7 @@ hex.workspace = true
 pulldown-cmark.workspace = true
 ureq.workspace = true
 sqlx.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"

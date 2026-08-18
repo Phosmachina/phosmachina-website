@@ -1957,6 +1957,7 @@ dependencies = [
 name = "phos-content"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "hex",
  "insta",
@@ -1969,6 +1970,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "toml",
+ "tracing",
  "ureq",
  "walkdir",
 ]
