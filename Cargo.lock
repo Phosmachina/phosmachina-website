@@ -1991,6 +1991,7 @@ dependencies = [
  "anyhow",
  "axum",
  "minify-html",
+ "phos-content",
  "phos-core",
  "serde",
  "sqlx",

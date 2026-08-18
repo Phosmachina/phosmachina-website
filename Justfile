@@ -10,7 +10,11 @@ dev-infra *ARGS:
 down:
     docker compose down
 
-# Drop & recreate both DBs, then apply migrations via the app
+# One ingestion pass over CONTENT_DIR (migrations applied first)
+ingest:
+    cargo run -q -p phos-web -- --ingest-only
+
+# Drop & recreate both DBs, then apply migrations + reingest main DB (spec §10)
 db-reset:
     docker compose exec -T postgres psql -U phos -d postgres \
         -c "DROP DATABASE IF EXISTS phosmachina_test;" \
@@ -19,6 +23,7 @@ db-reset:
         -c "CREATE DATABASE phosmachina_test;"
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --migrate-only
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo run -q -p phos-web -- --migrate-only
+    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --ingest-only
 
 check:
     cargo check --workspace

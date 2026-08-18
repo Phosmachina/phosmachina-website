@@ -13,13 +13,36 @@ async fn main() -> anyhow::Result<()> {
         )
         .init();
 
-    let migrate_only = std::env::args().any(|a| a == "--migrate-only");
+    let (migrate_only, ingest_only) = parse_flags(std::env::args().skip(1));
     let cfg = Config::from_env()?;
 
     let pool = sqlx::PgPool::connect(&cfg.database_url).await?;
     app::migrate(&pool).await?;
     if migrate_only {
         tracing::info!("migrations applied, exiting (--migrate-only)");
+        return Ok(());
+    }
+    if ingest_only {
+        let renderer = phos_content::kroki::KrokiRenderer::new(cfg.kroki_url.clone());
+        let report = phos_content::reconcile::reconcile(
+            &pool,
+            &cfg.content_dir,
+            &renderer,
+            cfg.asset_base(),
+        )
+        .await?;
+        println!(
+            "ingest: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} failed",
+            report.scanned,
+            report.upserted,
+            report.unchanged,
+            report.swept,
+            report.diagrams_rendered,
+            report.failed.len()
+        );
+        for (path, err) in &report.failed {
+            println!("  failed: {path}: {err}");
+        }
         return Ok(());
     }
 
@@ -32,4 +55,35 @@ async fn main() -> anyhow::Result<()> {
         })
         .await?;
     Ok(())
+}
+
+fn parse_flags(args: impl Iterator<Item = String>) -> (bool, bool) {
+    let mut migrate_only = false;
+    let mut ingest_only = false;
+    for a in args {
+        match a.as_str() {
+            "--migrate-only" => migrate_only = true,
+            "--ingest-only" => ingest_only = true,
+            _ => {}
+        }
+    }
+    (migrate_only, ingest_only)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn flags_default_false() {
+        assert_eq!(super::parse_flags(std::iter::empty()), (false, false));
+    }
+
+    #[test]
+    fn flags_parse_both() {
+        let args = [
+            "x".to_string(),
+            "--ingest-only".to_string(),
+            "--migrate-only".to_string(),
+        ];
+        assert_eq!(super::parse_flags(args.into_iter()), (true, true));
+    }
 }

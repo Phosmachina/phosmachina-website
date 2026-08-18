@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 phos-core = { path = "../phos-core" }
+phos-content = { path = "../phos-content" }
 axum = "0.8"
 tokio.workspace = true
 tower = "0.5"
