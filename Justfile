@@ -5,7 +5,7 @@ default:
 
 # Start backing services (add --profile diagrams for kroki)
 dev-infra *ARGS:
-    docker compose up -d {{ARGS}}
+    docker compose {{ARGS}} up -d
 
 down:
     docker compose down
