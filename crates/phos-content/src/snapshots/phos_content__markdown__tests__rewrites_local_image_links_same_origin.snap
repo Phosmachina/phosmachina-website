@@ -1,0 +1,5 @@
+---
+source: crates/phos-content/src/markdown.rs
+expression: out.html
+---
+<p><img src="/c/blog/hello/assets/pic.png" alt="alt" title="title" /></p>

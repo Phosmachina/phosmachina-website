@@ -1,0 +1,5 @@
+---
+source: crates/phos-content/src/markdown.rs
+expression: out.html
+---
+<img src="/assets/diagrams/dd294adbd647b1bb22d2256797c022a8dd87287e45761079a0de7daa6cb22cce.svg" alt="diagram">
