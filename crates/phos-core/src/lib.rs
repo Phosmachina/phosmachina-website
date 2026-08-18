@@ -31,6 +31,18 @@ pub enum Lang {
     En,
 }
 
+impl UnitKind {
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Blog => "blog", Self::Docs => "docs", Self::Art => "art" }
+    }
+}
+
+impl Lang {
+    pub fn as_str(&self) -> &'static str {
+        match self { Self::Fr => "fr", Self::En => "en" }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -51,5 +63,12 @@ mod tests {
         assert_eq!(unit.lang, Lang::Fr);
         assert!(unit.draft);
         assert_eq!(unit.tags, vec!["sketch".to_string()]);
+    }
+
+    #[test]
+    fn as_str_roundtrip_names() {
+        assert_eq!(crate::UnitKind::Blog.as_str(), "blog");
+        assert_eq!(crate::Lang::Fr.as_str(), "fr");
+        assert_eq!(crate::Lang::En.as_str(), "en");
     }
 }
