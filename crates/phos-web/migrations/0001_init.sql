@@ -15,7 +15,7 @@ CREATE TABLE units (
     tsv          tsvector,
     created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
-    UNIQUE (kind, slug)
+    UNIQUE (kind, slug, lang)
 );
 
 CREATE INDEX units_tsv_idx ON units USING GIN (tsv);
@@ -26,4 +26,12 @@ CREATE TABLE diagrams (
     hash       TEXT PRIMARY KEY,
     svg        TEXT NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- Spec §5.1: which diagrams a unit references (rendered HTML embeds their
+-- hash URLs). Drives retry-on-degraded and diagram garbage collection.
+CREATE TABLE unit_diagrams (
+    unit_id BIGINT NOT NULL REFERENCES units(id) ON DELETE CASCADE,
+    hash    TEXT NOT NULL,
+    PRIMARY KEY (unit_id, hash)
 );
