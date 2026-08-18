@@ -50,7 +50,6 @@ pub async fn units_with_missing_diagrams(pool: &PgPool) -> Result<HashSet<String
 
 /// One transaction: unit upsert (FTS computed in SQL, spec §5.2), junction
 /// replace, diagram inserts. `updated_at` is set explicitly (no trigger).
-#[allow(clippy::too_many_arguments)]
 pub async fn upsert_unit(
     pool: &PgPool,
     u: &UnitToStore<'_>,
@@ -168,8 +167,8 @@ mod tests {
             tags: &[],
             draft: false,
             content_hash: hash,
-            rendered_html: "<p>salut hello world</p>",
-            body_source: "salut hello world",
+            rendered_html: "<p>running cows</p>",
+            body_source: "running cows",
             diagram_hashes: &[],
         }
     }
@@ -185,16 +184,29 @@ mod tests {
         upsert_unit(&pool, &rec("blog/en/index.md", "en", "h2"), &[])
             .await
             .unwrap();
+        // corpus must stem differently per config (en: 'run'; fr: 'running'),
+        // else a wrong-config bug would go unnoticed.
+        let (discriminates,): (bool,) = sqlx::query_as(
+            "SELECT to_tsvector('french'::regconfig, 'Hello' || ' ' || 'running cows') \
+             <> to_tsvector('english'::regconfig, 'Hello' || ' ' || 'running cows')",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            discriminates,
+            "fixture corpus must distinguish french/english"
+        );
         // expected vectors computed by Postgres itself — deterministic
         let fr: (bool,) = sqlx::query_as(
-            "SELECT tsv = to_tsvector('french'::regconfig, 'Hello' || ' ' || 'salut hello world') \
+            "SELECT tsv = to_tsvector('french'::regconfig, 'Hello' || ' ' || 'running cows') \
              FROM units WHERE source_path = 'blog/hello/index.md'",
         )
         .fetch_one(&pool)
         .await
         .unwrap();
         let en: (bool,) = sqlx::query_as(
-            "SELECT tsv = to_tsvector('english'::regconfig, 'Hello' || ' ' || 'salut hello world') \
+            "SELECT tsv = to_tsvector('english'::regconfig, 'Hello' || ' ' || 'running cows') \
              FROM units WHERE source_path = 'blog/en/index.md'",
         )
         .fetch_one(&pool)

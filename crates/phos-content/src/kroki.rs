@@ -9,17 +9,29 @@ pub trait DiagramRenderer {
 /// background task so blocking is fine).
 pub struct KrokiRenderer {
     base: String,
+    agent: ureq::Agent,
 }
 
 impl KrokiRenderer {
     pub fn new(base: impl Into<String>) -> Self {
-        Self { base: base.into() }
+        // ureq 3 sets no timeouts by default: a hung Kroki (port open, no
+        // response) would block render() forever, defeating the
+        // degrade-to-<pre> + next-scan-retry design (spec §5.3).
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(std::time::Duration::from_secs(30)))
+            .build();
+        Self {
+            base: base.into(),
+            agent: ureq::Agent::new_with_config(config),
+        }
     }
 }
 
 impl DiagramRenderer for KrokiRenderer {
     fn render(&self, source: &str) -> Result<String, DiagramError> {
-        let mut resp = ureq::post(format!("{}/mermaid/svg", self.base))
+        let mut resp = self
+            .agent
+            .post(format!("{}/mermaid/svg", self.base))
             .send(source)
             .map_err(|e| match e {
                 ureq::Error::StatusCode(code) => DiagramError::Status(code),
