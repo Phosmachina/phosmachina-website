@@ -1,0 +1,6 @@
+---
+source: crates/phos-content/src/markdown.rs
+assertion_line: 318
+expression: out.html
+---
+<p><picture><source type="image/avif" srcset="/m/blog/hello/abc123-480.avif 480w, /m/blog/hello/abc123-960.avif 960w"><source type="image/webp" srcset="/m/blog/hello/abc123-480.webp 480w, /m/blog/hello/abc123-960.webp 960w"><img src="/c/blog/hello/assets/pic.jpg" alt="a sunset" title="dusk" sizes="100vw"></picture></p>

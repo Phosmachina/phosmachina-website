@@ -79,12 +79,17 @@ async fn process_unit(
         .lang
         .or(su.lang)
         .ok_or_else(|| anyhow::anyhow!("`lang` missing from front-matter of {}", su.source_path))?;
+    // Task 4 populates this from the media-gen report; empty for now, so
+    // rendering keeps the plain /c/ <img> behavior.
+    let images: std::collections::HashMap<String, crate::markdown::ImageVariants> =
+        std::collections::HashMap::new();
     let ctx = RenderCtx {
         asset_base,
         kind: su.kind.as_str(),
         slug: &su.slug,
         renderer,
         known_hashes: known_diagrams.clone(),
+        images: &images,
     };
     let rendered = render(&body, &ctx);
     for w in &rendered.warnings {

@@ -1,7 +1,23 @@
 use crate::kroki::DiagramRenderer;
 use crate::scan::sha256_hex;
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd, html};
+use std::collections::HashMap;
 use std::fmt::Write as _;
+
+/// One generated variant of a unit-local image (decision 20): the served
+/// URL plus its intrinsic width.
+pub struct VariantInfo {
+    pub width: u32,
+    pub format: String,
+    pub url: String,
+}
+
+/// Variants available for one unit-relative image path. Built by reconcile
+/// from the media-gen report; empty variants ⇒ plain /c/ <img>.
+pub struct ImageVariants {
+    pub hash: String,
+    pub variants: Vec<VariantInfo>,
+}
 
 /// Per-render context: where assets live, how diagrams render, and which
 /// diagram hashes are already stored (spec §5.1: render only on hash miss).
@@ -11,6 +27,9 @@ pub struct RenderCtx<'a> {
     pub slug: &'a str,
     pub renderer: &'a dyn DiagramRenderer,
     pub known_hashes: std::collections::HashSet<String>,
+    /// Variant URLs per unit-relative image path (decision 20). Missing key
+    /// or empty variants ⇒ plain <img> rewrite (gif/svg/unprocessed/degraded).
+    pub images: &'a HashMap<String, ImageVariants>,
 }
 
 pub struct RenderedDiagram {
@@ -36,18 +55,59 @@ impl Rendered {
     }
 }
 
-/// Local asset links (images only in B2) → `{asset_base}/c/{kind}/{slug}/{rel}`
-/// (decision D18). Absolute, fragment, and URL-qualified dests pass through.
-fn rewrite_image_dest(dest: &str, ctx: &RenderCtx<'_>) -> String {
+/// Unit-relative path of a local (rewritable) image dest: None for
+/// absolute, fragment, URL-qualified, and mailto dests.
+fn local_rel(dest: &str) -> Option<&str> {
     if dest.contains("://")
         || dest.starts_with('/')
         || dest.starts_with('#')
         || dest.starts_with("mailto:")
     {
-        return dest.to_string();
+        return None;
     }
-    let rel = dest.strip_prefix("./").unwrap_or(dest);
-    format!("{}/c/{}/{}/{}", ctx.asset_base, ctx.kind, ctx.slug, rel)
+    Some(dest.strip_prefix("./").unwrap_or(dest))
+}
+
+/// Local asset links (images only in B2) → `{asset_base}/c/{kind}/{slug}/{rel}`
+/// (decision D18). Absolute, fragment, and URL-qualified dests pass through.
+fn rewrite_image_dest(dest: &str, ctx: &RenderCtx<'_>) -> String {
+    match local_rel(dest) {
+        Some(rel) => format!("{}/c/{}/{}/{}", ctx.asset_base, ctx.kind, ctx.slug, rel),
+        None => dest.to_string(),
+    }
+}
+
+/// <picture> markup for a variant-processed image (decision 20): avif
+/// source first, webp second, original /c/ URL as the <img> fallback.
+fn picture_html(variants: &[VariantInfo], fallback_src: &str, alt: &str, title: &str) -> String {
+    let srcset = |fmt: &str| -> String {
+        variants
+            .iter()
+            .filter(|v| v.format == fmt)
+            .map(|v| format!("{} {}w", v.url, v.width))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = String::from("<picture>");
+    for fmt in ["avif", "webp"] {
+        let s = srcset(fmt);
+        if !s.is_empty() {
+            let _ = write!(out, r#"<source type="image/{fmt}" srcset="{s}">"#);
+        }
+    }
+    let title_attr = if title.is_empty() {
+        String::new()
+    } else {
+        format!(r#" title="{}""#, escape_html(title))
+    };
+    let _ = write!(
+        out,
+        r#"<img src="{}" alt="{}"{title_attr} sizes="100vw">"#,
+        fallback_src,
+        escape_html(alt)
+    );
+    out.push_str("</picture>");
+    out
 }
 
 /// Escape text for HTML output. pulldown-cmark 0.13 no longer exposes its
@@ -120,6 +180,14 @@ pub fn render(body: &str, ctx: &RenderCtx<'_>) -> Rendered {
     let mut events: Vec<Event> = Vec::new();
     let mut in_mermaid = false;
     let mut code_text = String::new();
+    // Buffered <picture> emission (decision 20): when the current image has
+    // variants, buffer its alt text and emit the whole element as Html at
+    // the image End event. The variants borrow lives as long as ctx.
+    let mut pic_on = false;
+    let mut pic_alt = String::new();
+    let mut pic_title = String::new();
+    let mut pic_src = String::new();
+    let mut pic_variants: &[VariantInfo] = &[];
     for ev in Parser::new_ext(body, opts) {
         match ev {
             Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(lang)))
@@ -141,13 +209,35 @@ pub fn render(body: &str, ctx: &RenderCtx<'_>) -> Rendered {
                 title,
                 id,
             }) => {
-                let dest_url = rewrite_image_dest(&dest_url, ctx).into();
-                events.push(Event::Start(Tag::Image {
-                    link_type,
-                    dest_url,
-                    title,
-                    id,
-                }));
+                let fallback = rewrite_image_dest(&dest_url, ctx);
+                if let Some(iv) = local_rel(&dest_url).and_then(|rel| ctx.images.get(rel))
+                    && !iv.variants.is_empty()
+                {
+                    pic_on = true;
+                    pic_alt.clear();
+                    pic_title = title.to_string();
+                    pic_src = fallback;
+                    pic_variants = &iv.variants;
+                } else {
+                    events.push(Event::Start(Tag::Image {
+                        link_type,
+                        dest_url: fallback.into(),
+                        title,
+                        id,
+                    }));
+                }
+            }
+            Event::Text(t) if pic_on => pic_alt.push_str(&t),
+            // Inline HTML inside the alt (e.g. ![<a> & 'b'](...)) is part of
+            // the literal alt text — buffer it too, or it would leak as a
+            // stray tag ahead of the <picture>.
+            Event::InlineHtml(t) if pic_on => pic_alt.push_str(&t),
+            Event::SoftBreak | Event::HardBreak if pic_on => pic_alt.push(' '),
+            Event::End(TagEnd::Image) if pic_on => {
+                pic_on = false;
+                events.push(Event::Html(
+                    picture_html(pic_variants, &pic_src, &pic_alt, &pic_title).into(),
+                ));
             }
             other if !in_mermaid => events.push(other),
             _ => {}
@@ -163,37 +253,157 @@ mod tests {
     use crate::kroki::DiagramError;
     use crate::kroki::test_helpers::StubRenderer;
     use insta::assert_snapshot;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
 
-    fn ctx<'a>(asset_base: &'a str) -> RenderCtx<'a> {
+    fn empty_ctx<'a>(
+        asset_base: &'a str,
+        images: &'a HashMap<String, ImageVariants>,
+    ) -> RenderCtx<'a> {
         RenderCtx {
             asset_base,
             kind: "blog",
             slug: "hello",
             renderer: &StubRenderer,
             known_hashes: HashSet::new(),
+            images,
         }
+    }
+
+    fn images_map(hash: &str, widths: &[u32]) -> HashMap<String, ImageVariants> {
+        let variants = widths
+            .iter()
+            .flat_map(|w| {
+                [
+                    VariantInfo {
+                        width: *w,
+                        format: "avif".into(),
+                        url: format!("/m/blog/hello/{hash}-{w}.avif"),
+                    },
+                    VariantInfo {
+                        width: *w,
+                        format: "webp".into(),
+                        url: format!("/m/blog/hello/{hash}-{w}.webp"),
+                    },
+                ]
+            })
+            .collect();
+        let mut m = HashMap::new();
+        m.insert(
+            "assets/pic.jpg".to_string(),
+            ImageVariants {
+                hash: hash.into(),
+                variants,
+            },
+        );
+        m
+    }
+
+    #[test]
+    fn picture_emitted_for_variant_image() {
+        let images = images_map("abc123", &[480, 960]);
+        let ctx2 = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: HashSet::new(),
+            images: &images,
+        };
+        let out = render("![a sunset](./assets/pic.jpg \"dusk\")\n", &ctx2);
+        let html = &out.html;
+        assert!(html.contains("<picture>"), "html: {html}");
+        // avif source first, then webp (best compression first)
+        let avif = html
+            .find(r#"<source type="image/avif""#)
+            .expect("avif source");
+        let webp = html
+            .find(r#"<source type="image/webp""#)
+            .expect("webp source");
+        assert!(avif < webp);
+        assert!(html.contains(
+            r#"srcset="/m/blog/hello/abc123-480.avif 480w, /m/blog/hello/abc123-960.avif 960w""#
+        ));
+        // fallback <img> keeps the original /c/ URL, alt, title, sizes
+        assert!(html.contains(r#"src="/c/blog/hello/assets/pic.jpg""#));
+        assert!(html.contains(r#"alt="a sunset""#));
+        assert!(html.contains(r#"title="dusk""#));
+        assert!(html.contains(r#"sizes="100vw""#));
+        assert_snapshot!(out.html);
+    }
+
+    #[test]
+    fn picture_alt_is_escaped() {
+        let images = images_map("h", &[480]);
+        let ctx2 = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: HashSet::new(),
+            images: &images,
+        };
+        // Brief erratum: the assertion pins &#39; (single quotes) — the input
+        // must use 'b', not "b" (escape_html maps " → &quot;).
+        let out = render("![<a> & 'b'](assets/pic.jpg)\n", &ctx2);
+        assert!(
+            out.html.contains(r#"alt="&lt;a&gt; &amp; &#39;b&#39;""#),
+            "html: {}",
+            out.html
+        );
+    }
+
+    #[test]
+    fn empty_variants_and_unknown_images_stay_plain_img() {
+        let mut images = images_map("h", &[480]);
+        images.insert(
+            "assets/tiny.png".into(),
+            ImageVariants {
+                hash: "t".into(),
+                variants: vec![],
+            },
+        );
+        let ctx2 = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: HashSet::new(),
+            images: &images,
+        };
+        let out = render("![t](assets/tiny.png) ![g](assets/anim.gif)\n", &ctx2);
+        assert!(!out.html.contains("<picture>"), "html: {}", out.html);
+        assert!(out.html.contains(r#"src="/c/blog/hello/assets/tiny.png""#));
+        assert!(out.html.contains(r#"src="/c/blog/hello/assets/anim.gif""#));
     }
 
     #[test]
     fn renders_basic_markdown_with_tables() {
-        let out = render("# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n", &ctx(""));
+        let images = HashMap::new();
+        let out = render(
+            "# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n",
+            &empty_ctx("", &images),
+        );
         assert!(out.html.contains("<table>"));
         assert_snapshot!(out.html);
     }
 
     #[test]
     fn rewrites_local_image_links_same_origin() {
-        let out = render("![alt](./assets/pic.png \"title\")\n", &ctx(""));
+        let images = HashMap::new();
+        let out = render(
+            "![alt](./assets/pic.png \"title\")\n",
+            &empty_ctx("", &images),
+        );
         assert!(out.html.contains(r#"src="/c/blog/hello/assets/pic.png""#));
         assert_snapshot!(out.html);
     }
 
     #[test]
     fn rewrites_local_image_links_with_static_origin() {
+        let images = HashMap::new();
         let out = render(
             "![alt](assets/pic.png)\n",
-            &ctx("http://static.localhost:3000"),
+            &empty_ctx("http://static.localhost:3000", &images),
         );
         assert!(
             out.html
@@ -203,9 +413,10 @@ mod tests {
 
     #[test]
     fn leaves_external_and_absolute_links_alone() {
+        let images = HashMap::new();
         let out = render(
             "![a](https://x.test/i.png) ![b](/abs/i.png) ![c](#frag)\n[text](./page)\n",
-            &ctx(""),
+            &empty_ctx("", &images),
         );
         assert!(out.html.contains("https://x.test/i.png"));
         assert!(out.html.contains("/abs/i.png"));
@@ -218,8 +429,9 @@ mod tests {
 
     #[test]
     fn mermaid_block_becomes_img_and_returns_svg() {
+        let images = HashMap::new();
         let src = "graph TD\n  A --> B\n";
-        let out = render(&format!("```mermaid\n{src}```\n"), &ctx(""));
+        let out = render(&format!("```mermaid\n{src}```\n"), &empty_ctx("", &images));
         let hash = sha256_hex(src.as_bytes());
         assert!(
             out.html
@@ -246,12 +458,14 @@ mod tests {
         });
         let src = "graph TD\n  A --> B\n";
         let hash = crate::scan::sha256_hex(src.as_bytes());
+        let images = HashMap::new();
         let ctx2 = RenderCtx {
             asset_base: "",
             kind: "blog",
             slug: "hello",
             renderer: &renderer,
             known_hashes: [hash.clone()].into(),
+            images: &images,
         };
         let out = render(&format!("```mermaid\n{src}```\n"), &ctx2);
         assert!(out.html.contains(&format!("/assets/diagrams/{hash}.svg")));
@@ -268,12 +482,14 @@ mod tests {
     fn failed_mermaid_degrades_to_pre_with_warning() {
         let renderer =
             crate::kroki::test_helpers::FnRenderer(|_| Err(DiagramError::Transport("down".into())));
+        let images = HashMap::new();
         let ctx2 = RenderCtx {
             asset_base: "",
             kind: "blog",
             slug: "s",
             renderer: &renderer,
             known_hashes: Default::default(),
+            images: &images,
         };
         let out = render("```mermaid\ngraph TD\n  A --> B\n```\n", &ctx2);
         assert!(out.html.contains("<pre>"), "html: {}", out.html);
