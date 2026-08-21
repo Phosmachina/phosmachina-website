@@ -290,12 +290,17 @@ mod tests {
         let body = body_str(res).await;
         assert!(body.contains("Salut le monde"));
         assert!(!body.contains("WIP"), "drafts never listed");
+        // Language switcher: each link carries its own href + hreflang.
+        assert!(body.contains("href=\"/fr/\" hreflang=\"fr\""));
+        assert!(body.contains("href=\"/en/\" hreflang=\"en\""));
 
         let res = get("/en/blog/hello").await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = body_str(res).await;
         assert!(body.contains("Hello world"));
         assert!(body.contains("lang=\"en\""));
+        assert!(body.contains("href=\"/fr/\" hreflang=\"fr\""));
+        assert!(body.contains("href=\"/en/\" hreflang=\"en\""));
 
         assert_eq!(get("/fr/blog/wip").await.status(), StatusCode::NOT_FOUND);
         assert_eq!(get("/en/blog/hello").await.status(), StatusCode::OK);

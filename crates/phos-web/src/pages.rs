@@ -45,6 +45,7 @@ pub struct Ui {
     pub prefix: &'static str,
     pub lang_code: &'static str,
     pub alt_prefix: &'static str,
+    pub alt_lang_code: &'static str,
     pub asset_base: String,
     #[allow(dead_code)] // consumed by Tasks 4-8 (feed, search, JSON-LD)
     pub public_origin: String,
@@ -52,15 +53,16 @@ pub struct Ui {
 
 impl Ui {
     pub fn new(lang: Lang, state: &AppState) -> Self {
-        let (prefix, lang_code, alt_prefix) = match lang {
-            Lang::Fr => ("/fr", "fr", "/en"),
-            Lang::En => ("/en", "en", "/fr"),
+        let (prefix, lang_code, alt_prefix, alt_lang_code) = match lang {
+            Lang::Fr => ("/fr", "fr", "/en", "en"),
+            Lang::En => ("/en", "en", "/fr", "fr"),
         };
         Ui {
             lang,
             prefix,
             lang_code,
             alt_prefix,
+            alt_lang_code,
             asset_base: state.asset_base.clone(),
             public_origin: state.public_origin.clone(),
         }
