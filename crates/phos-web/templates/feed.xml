@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="{{ lang_code }}">
+  <title>Phosmachina — {{ t_feed_title }}</title>
+  <id>{{ public_origin }}{{ prefix }}/blog/feed.xml</id>
+  <link rel="self" href="{{ public_origin }}{{ prefix }}/blog/feed.xml"/>
+  <link rel="alternate" href="{{ public_origin }}{{ prefix }}/blog"/>
+  <updated>{{ feed_updated }}</updated>
+{%- for e in entries %}
+  <entry>
+    <title>{{ e.title }}</title>
+    <id>{{ public_origin }}{{ prefix }}/blog/{{ e.slug }}</id>
+    <link rel="alternate" href="{{ public_origin }}{{ prefix }}/blog/{{ e.slug }}"/>
+    <published>{{ e.published_rfc3339 }}</published>
+    <updated>{{ e.updated_rfc3339 }}</updated>
+  </entry>
+{%- endfor %}
+</feed>

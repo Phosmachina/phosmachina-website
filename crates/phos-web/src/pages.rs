@@ -361,6 +361,73 @@ pub async fn search_page(
     .into_response())
 }
 
+pub struct FeedItemView {
+    pub slug: String,
+    pub title: String,
+    pub published_rfc3339: String,
+    pub updated_rfc3339: String,
+}
+
+/// Atom 1.0 feed for one language's blog (spec §4). Standalone XML — it
+/// deliberately does NOT extend base.html. askama maps the `.xml` extension
+/// to its Html escaper, which escapes all five XML metacharacters as
+/// numeric character refs (`&` → `&#38;`, …), so titles and slugs (user
+/// content) are safe in both text nodes and attributes.
+#[derive(Template)]
+#[template(path = "feed.xml")]
+pub struct FeedPage {
+    lang_code: String,
+    prefix: String,
+    public_origin: String,
+    t_feed_title: String,
+    feed_updated: String,
+    entries: Vec<FeedItemView>,
+}
+
+/// `feed_updated` is the newest entry `updated_at` (Utc::now when the feed
+/// is empty): the feed's <updated> reflects actual content changes.
+pub async fn feed(State(state): State<AppState>, lang: PathLang) -> Result<Response, ServerError> {
+    let entries_raw = queries::recent_for_feed(&state.pool, lang.as_str(), 20).await?;
+    let feed_updated = entries_raw
+        .iter()
+        .map(|e| e.updated_at)
+        .max()
+        .unwrap_or_else(chrono::Utc::now)
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let entries = entries_raw
+        .into_iter()
+        .map(|e| FeedItemView {
+            slug: e.slug,
+            title: e.title,
+            published_rfc3339: e
+                .published_at
+                .and_time(chrono::NaiveTime::MIN)
+                .and_utc()
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            updated_rfc3339: e
+                .updated_at
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        })
+        .collect();
+    let body = FeedPage {
+        lang_code: lang.as_str().to_string(),
+        prefix: crate::lang::prefix(&lang).to_string(),
+        public_origin: state.public_origin.clone(),
+        t_feed_title: match lang {
+            Lang::Fr => "Blog".into(),
+            Lang::En => "Blog".into(),
+        },
+        feed_updated,
+        entries,
+    }
+    .render()?;
+    Ok((
+        [(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")],
+        axum::body::Body::from(body),
+    )
+        .into_response())
+}
+
 #[derive(Template)]
 #[template(path = "404.html")]
 pub struct NotFoundPage {
@@ -448,5 +515,40 @@ mod tests {
         .render()
         .unwrap();
         insta::assert_snapshot!(html);
+    }
+
+    /// Docker-free render check (spec §12 style): fixed data, no DB. The
+    /// DB-backed /fr/blog/feed.xml behaviour is covered by the #[ignore]d
+    /// route test in app.rs. askama 0.14 maps the .xml extension to its Html
+    /// escaper, which emits numeric character refs — all five XML
+    /// metacharacters (& < > ' ") must be escaped, in text nodes as well as
+    /// attributes (titles and slugs are user content).
+    #[test]
+    fn feed_page_renders_atom_with_escaped_titles() {
+        let xml = FeedPage {
+            lang_code: "fr".into(),
+            prefix: "/fr".into(),
+            public_origin: "https://phosmachina.example".into(),
+            t_feed_title: "Blog".into(),
+            feed_updated: "2026-08-21T12:00:00Z".into(),
+            entries: vec![FeedItemView {
+                slug: "amp".into(),
+                title: "A&<>'\"B".into(),
+                published_rfc3339: "2026-08-01T00:00:00Z".into(),
+                updated_rfc3339: "2026-08-02T03:04:05Z".into(),
+            }],
+        }
+        .render()
+        .unwrap();
+        assert!(xml.starts_with("<?xml"));
+        assert!(xml.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:lang=\"fr\">"));
+        assert!(xml.contains("<title>Phosmachina — Blog</title>"));
+        assert!(xml.contains("href=\"https://phosmachina.example/fr/blog/feed.xml\""));
+        assert!(xml.contains("<id>https://phosmachina.example/fr/blog/amp</id>"));
+        assert!(xml.contains("<published>2026-08-01T00:00:00Z</published>"));
+        assert!(xml.contains("<updated>2026-08-02T03:04:05Z</updated>"));
+        assert_eq!(xml.matches("<entry>").count(), 1);
+        assert!(xml.contains("<title>A&#38;&#60;&#62;&#39;&#34;B</title>"));
+        assert!(!xml.contains("A&<"), "raw metacharacters must not leak");
     }
 }

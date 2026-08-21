@@ -61,6 +61,11 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/en/blog", axum::routing::get(pages::blog_list))
         .route("/fr/blog/tag/{tag}", axum::routing::get(pages::blog_tag))
         .route("/en/blog/tag/{tag}", axum::routing::get(pages::blog_tag))
+        // Atom feed (spec §4): axum 0.8's static segment beats the {slug}
+        // param regardless of order; kept adjacent to the blog routes for
+        // readability.
+        .route("/fr/blog/feed.xml", axum::routing::get(pages::feed))
+        .route("/en/blog/feed.xml", axum::routing::get(pages::feed))
         .route("/fr/blog/{slug}", axum::routing::get(pages::blog_unit))
         .route("/en/blog/{slug}", axum::routing::get(pages::blog_unit))
         .route("/fr/docs", axum::routing::get(pages::docs_list))
@@ -390,6 +395,50 @@ mod tests {
         let res = app.oneshot(req_uri("/en/search?q=running")).await.unwrap();
         let body = body_str(res).await;
         assert!(body.contains("Cows running"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn atom_feed_serves_blog_entries_with_escaping() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        for t in [
+            "DELETE FROM unit_diagrams",
+            "DELETE FROM units",
+            "DELETE FROM diagrams",
+        ] {
+            sqlx::query(t).execute(&pool).await.unwrap();
+        }
+        seed_unit(&pool, "blog", "a", "fr", "Amp & Stuff", 1, &[], false).await;
+        seed_unit(&pool, "blog", "b", "en", "English only", 2, &[], false).await;
+        seed_unit(&pool, "docs", "d", "fr", "Doc", 3, &[], false).await;
+        let app = build_router(test_state(pool));
+
+        let res = app.oneshot(req_uri("/fr/blog/feed.xml")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("application/atom+xml")
+        );
+        let body = body_str(res).await;
+        assert!(
+            body.starts_with("<?xml"),
+            "got: {}",
+            &body[..40.min(body.len())]
+        );
+        assert!(body.contains("<feed xmlns=\"http://www.w3.org/2005/Atom\" xml:lang=\"fr\">"));
+        // askama 0.14's .xml (Html) escaper emits numeric character refs.
+        assert!(
+            body.contains("<title>Amp &#38; Stuff</title>"),
+            "XML-escaped"
+        );
+        assert!(body.contains("/fr/blog/a</id>") || body.contains("/fr/blog/a"));
+        assert_eq!(body.matches("<entry>").count(), 1, "en + docs excluded");
+        assert!(!body.contains("English only"));
     }
 
     #[tokio::test]
