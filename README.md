@@ -60,3 +60,14 @@ content/
     old-post/            # monolingual: one unit, lang from front-matter
       index.md
 ```
+
+## Media variants (decision 20)
+
+Every raster image inside a content unit (`jpeg/png/webp/avif`, including
+blog/docs `assets/`) is processed at ingestion into 480/960/1600/2400
+webp+avif variants under `MEDIA_DIR` (default `media/`, disposable — delete
+it and reingest to rebuild). Pages render `<picture>` with the original
+`/c/` URL as fallback; gif/svg stay plain images. The pipeline is one
+`bun tools/media-gen.ts` spawn per reconcile pass; if it fails, images
+degrade to `/c/` and retry on the next pass. `just media-build` regenerates
+the whole tree in bulk.

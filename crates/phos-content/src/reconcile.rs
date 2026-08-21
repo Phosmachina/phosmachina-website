@@ -1,8 +1,10 @@
 use crate::front_matter::split_front_matter;
 use crate::kroki::DiagramRenderer;
-use crate::markdown::{RenderCtx, render};
+use crate::markdown::{ImageVariants, RenderCtx, render};
+use crate::media::{self, Manifest, MediaGen, MediaJob};
 use crate::scan::scan;
 use crate::store::{self, UnitToStore};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 #[derive(Debug, Default, PartialEq)]
@@ -12,16 +14,20 @@ pub struct ReconcileReport {
     pub upserted: usize,
     pub swept: usize,
     pub diagrams_rendered: usize,
+    pub media_units: usize,
     pub failed: Vec<(String, String)>,
 }
 
-/// One reconciliation pass (spec §5.1): scan → skip unchanged (hash match and
-/// no missing diagrams) → render + upsert → sweep → GC. Per-unit failures are
-/// collected; only infrastructure failures abort the pass.
+/// One reconciliation pass (spec §5.1): scan → skip unchanged (hash match,
+/// no missing diagrams, no degraded media) → one batched media-gen spawn →
+/// render + upsert → sweep (unlinking dead variant files) → GC. Per-unit
+/// failures are collected; only infrastructure failures abort the pass.
 pub async fn reconcile(
     pool: &sqlx::PgPool,
     content_dir: &Path,
+    media_root: &Path,
     renderer: &dyn DiagramRenderer,
+    media: &dyn MediaGen,
     asset_base: &str,
 ) -> anyhow::Result<ReconcileReport> {
     if !content_dir.is_dir() {
@@ -40,14 +46,139 @@ pub async fn reconcile(
     };
     let mut live: Vec<String> = Vec::with_capacity(scanned_units.len());
 
+    // Degraded-media retry (decision 20): a unit whose raster files are not
+    // fully covered by media_images rows reprocesses despite a hash match —
+    // the same contract as units_with_missing_diagrams.
+    let stored_media = store::load_media_relpaths(pool).await?;
+    let mut degraded_media: HashSet<String> = Default::default();
+    for su in &scanned_units {
+        let stored_relpaths = stored_media.get(&su.source_path);
+        if media::raster_files(&su.dir)
+            .iter()
+            .any(|rel| !stored_relpaths.is_some_and(|s| s.contains(rel)))
+        {
+            degraded_media.insert(su.source_path.clone());
+        }
+    }
+
+    let mut needs_work: Vec<&crate::scan::ScannedUnit> = Vec::new();
     for su in &scanned_units {
         live.push(su.source_path.clone());
         let unchanged = stored.get(&su.source_path) == Some(&su.unit_hash);
-        if unchanged && !degraded.contains(&su.source_path) {
+        if unchanged
+            && !degraded.contains(&su.source_path)
+            && !degraded_media.contains(&su.source_path)
+        {
             report.unchanged += 1;
             continue;
         }
-        match process_unit(pool, su, renderer, asset_base, &known_diagrams).await {
+        needs_work.push(su);
+    }
+
+    // One media-gen spawn per pass, over all changed units (decision 20).
+    // Jobs are deduped by (kind, slug): a bilingual slug dir is two units
+    // sharing one image set.
+    let mut images_by_unit: HashMap<String, HashMap<String, ImageVariants>> = HashMap::new();
+    let mut store_images: HashMap<String, Vec<store::ImageToStore>> = HashMap::new();
+    if !needs_work.is_empty() {
+        let mut jobs: BTreeMap<(String, String), MediaJob> = BTreeMap::new();
+        for su in &needs_work {
+            let images = media::raster_files(&su.dir);
+            if images.is_empty() {
+                continue;
+            }
+            jobs.entry((su.kind.as_str().to_string(), su.slug.clone()))
+                .or_insert(MediaJob {
+                    kind: su.kind.as_str().to_string(),
+                    slug: su.slug.clone(),
+                    dir: su.dir.clone(),
+                    images,
+                });
+        }
+        if !jobs.is_empty() {
+            let manifest = Manifest {
+                media_root: media_root.to_path_buf(),
+                widths: media::WIDTHS.to_vec(),
+                jobs: jobs.into_values().collect(),
+            };
+            match media.generate(&manifest) {
+                Ok(rep) => {
+                    let by_key: HashMap<(String, String), &media::UnitMedia> = rep
+                        .units
+                        .iter()
+                        .map(|u| ((u.kind.clone(), u.slug.clone()), u))
+                        .collect();
+                    for su in &needs_work {
+                        let Some(unit_rep) =
+                            by_key.get(&(su.kind.as_str().to_string(), su.slug.clone()))
+                        else {
+                            continue;
+                        };
+                        let mut render_map = HashMap::new();
+                        let mut to_store = Vec::new();
+                        for img in &unit_rep.images {
+                            if img.error.is_some() {
+                                continue; // retried next pass via relpath check
+                            }
+                            render_map.insert(
+                                img.relpath.clone(),
+                                ImageVariants {
+                                    hash: img.hash.clone(),
+                                    variants: img
+                                        .variants
+                                        .iter()
+                                        .map(|v| crate::markdown::VariantInfo {
+                                            width: v.width.max(0) as u32,
+                                            format: v.format.clone(),
+                                            url: format!("{}/m/{}", asset_base, v.relpath),
+                                        })
+                                        .collect(),
+                                },
+                            );
+                            to_store.push(store::ImageToStore {
+                                relpath: img.relpath.clone(),
+                                source_hash: img.hash.clone(),
+                                variants: img
+                                    .variants
+                                    .iter()
+                                    .map(|v| store::VariantToStore {
+                                        width: v.width,
+                                        format: v.format.clone(),
+                                        relpath: v.relpath.clone(),
+                                    })
+                                    .collect(),
+                            });
+                        }
+                        if !to_store.is_empty() {
+                            report.media_units += 1;
+                        }
+                        images_by_unit.insert(su.source_path.clone(), render_map);
+                        store_images.insert(su.source_path.clone(), to_store);
+                    }
+                }
+                Err(e) => tracing::error!(
+                    "media-gen failed: {e} — images degrade to /c/ and retry next pass"
+                ),
+            }
+        }
+    }
+
+    let no_images: HashMap<String, ImageVariants> = HashMap::new();
+    let no_store: Vec<store::ImageToStore> = Vec::new();
+    for su in needs_work {
+        let images = images_by_unit.get(&su.source_path).unwrap_or(&no_images);
+        let to_store = store_images.get(&su.source_path).unwrap_or(&no_store);
+        match process_unit(
+            pool,
+            su,
+            renderer,
+            asset_base,
+            &known_diagrams,
+            images,
+            to_store,
+        )
+        .await
+        {
             Ok(diagrams) => {
                 report.upserted += 1;
                 report.diagrams_rendered += diagrams;
@@ -58,6 +189,14 @@ pub async fn reconcile(
 
     let swept = store::sweep(pool, &live).await?;
     report.swept = swept.units as usize;
+    for rel in &swept.media_files {
+        let file = media_root.join(rel);
+        if let Err(e) = std::fs::remove_file(&file)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!("cannot remove variant file {}: {e}", file.display());
+        }
+    }
     store::gc_diagrams(pool).await?;
     Ok(report)
 }
@@ -68,7 +207,9 @@ async fn process_unit(
     su: &crate::scan::ScannedUnit,
     renderer: &dyn DiagramRenderer,
     asset_base: &str,
-    known_diagrams: &std::collections::HashSet<String>,
+    known_diagrams: &HashSet<String>,
+    media_images: &HashMap<String, ImageVariants>,
+    store_images: &[store::ImageToStore],
 ) -> anyhow::Result<usize> {
     let raw = std::fs::read_to_string(su.dir.join(su.index_file()))?;
     let (fm, body) = split_front_matter(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -79,17 +220,13 @@ async fn process_unit(
         .lang
         .or(su.lang)
         .ok_or_else(|| anyhow::anyhow!("`lang` missing from front-matter of {}", su.source_path))?;
-    // Task 4 populates this from the media-gen report; empty for now, so
-    // rendering keeps the plain /c/ <img> behavior.
-    let images: std::collections::HashMap<String, crate::markdown::ImageVariants> =
-        std::collections::HashMap::new();
     let ctx = RenderCtx {
         asset_base,
         kind: su.kind.as_str(),
         slug: &su.slug,
         renderer,
         known_hashes: known_diagrams.clone(),
-        images: &images,
+        images: media_images,
     };
     let rendered = render(&body, &ctx);
     for w in &rendered.warnings {
@@ -108,7 +245,7 @@ async fn process_unit(
         rendered_html: &rendered.html,
         body_source: &body,
         diagram_hashes: &rendered.attempted_hashes,
-        images: &[],
+        images: store_images,
     };
     store::upsert_unit(pool, &rec, &rendered.svg_pairs()).await?;
     Ok(rendered.diagrams.len())
@@ -126,6 +263,14 @@ mod tests {
         let url = std::env::var("DATABASE_URL").expect("run via `just test-integration`");
         let pool = sqlx::PgPool::connect(&url).await.unwrap();
         sqlx::query("DELETE FROM unit_diagrams")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media_variants")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media_images")
             .execute(&pool)
             .await
             .unwrap();
@@ -181,15 +326,38 @@ mod tests {
         n
     }
 
+    fn media_root(root: &TempDir) -> std::path::PathBuf {
+        let p = root.path().join("media-root");
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn ok_report() -> crate::media::Report {
+        // One image, 2 widths × 2 formats, hash "h1" — matches assets/pic.png
+        serde_json::from_str(
+            r#"{"units":[{"kind":"blog","slug":"picpost","images":[
+                {"relpath":"assets/pic.png","hash":"h1","error":null,
+                 "variants":[
+                   {"width":480,"format":"webp","relpath":"blog/picpost/h1-480.webp"},
+                   {"width":480,"format":"avif","relpath":"blog/picpost/h1-480.avif"},
+                   {"width":960,"format":"webp","relpath":"blog/picpost/h1-960.webp"},
+                   {"width":960,"format":"avif","relpath":"blog/picpost/h1-960.avif"}]}]}]}"#,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn missing_content_dir_is_an_error_not_a_wipe() {
         let pool =
             sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/nope").unwrap();
         let missing = std::path::Path::new("/definitely/not/a/content/dir");
+        let media_root = TempDir::new().unwrap();
         let err = reconcile(
             &pool,
             missing,
+            media_root.path(),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -213,7 +381,9 @@ mod tests {
         let report = reconcile(
             &pool,
             root.path(),
+            &media_root(&root),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -226,6 +396,7 @@ mod tests {
                 upserted: 2,
                 swept: 0,
                 diagrams_rendered: 1,
+                media_units: 0,
                 failed: vec![]
             }
         );
@@ -242,7 +413,9 @@ mod tests {
         let report = reconcile(
             &pool,
             root.path(),
+            &media_root(&root),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -283,9 +456,27 @@ mod tests {
             calls.fetch_add(1, Ordering::SeqCst);
             Ok(format!("<svg>{src}</svg>"))
         });
-        reconcile(&pool, root.path(), &counting, "").await.unwrap();
+        reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &counting,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
         let after_first = calls.load(Ordering::SeqCst);
-        let report = reconcile(&pool, root.path(), &counting, "").await.unwrap();
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &counting,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(after_first, 1);
         assert_eq!(report.unchanged, 1);
         assert_eq!(report.upserted, 0);
@@ -303,7 +494,16 @@ mod tests {
         let root = TempDir::new().unwrap();
         write_unit(&root, "alpha", "fr", true);
         let failing = FnRenderer(|_| Err(crate::kroki::DiagramError::Transport("down".into())));
-        let r1 = reconcile(&pool, root.path(), &failing, "").await.unwrap();
+        let r1 = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &failing,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(r1.diagrams_rendered, 0);
         let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units")
             .fetch_one(&pool)
@@ -312,7 +512,16 @@ mod tests {
         assert!(html.0.contains("<pre>"), "degraded: {}", html.0);
         // renderer recovers — retry must trigger via missing-diagram detection
         let ok = FnRenderer(|_| Ok("<svg>fixed</svg>".into()));
-        let r2 = reconcile(&pool, root.path(), &ok, "").await.unwrap();
+        let r2 = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &ok,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
         assert_eq!(
             r2.upserted, 1,
             "degraded unit must be reprocessed despite matching hash"
@@ -331,7 +540,9 @@ mod tests {
         reconcile(
             &pool,
             root.path(),
+            &media_root(&root),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -340,7 +551,9 @@ mod tests {
         let report = reconcile(
             &pool,
             root.path(),
+            &media_root(&root),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -362,7 +575,9 @@ mod tests {
         let report = reconcile(
             &pool,
             root.path(),
+            &media_root(&root),
             &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
             "",
         )
         .await
@@ -371,5 +586,138 @@ mod tests {
         assert_eq!(report.failed.len(), 1);
         assert_eq!(report.failed[0].0, "blog/bad/index.md");
         assert_eq!(count(&pool, "units").await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn media_variants_stored_and_picture_rendered() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.media_units, 1);
+        let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(html.0.contains("<picture>"), "html: {}", html.0);
+        assert!(html.0.contains("/m/blog/picpost/h1-480.avif"));
+        assert!(html.0.contains(r#"src="/c/blog/picpost/assets/pic.png""#));
+        let (variants,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_variants")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(variants, 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn media_failure_degrades_then_retries_next_pass() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let failing = crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| {
+            Err("bun missing".into())
+        });
+        reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &failing,
+            "",
+        )
+        .await
+        .unwrap();
+        let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(html.0.contains(r#"src="/c/blog/picpost/assets/pic.png""#));
+        assert!(!html.0.contains("<picture>"));
+        let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_images")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+        // tool recovers — retry must trigger despite the unchanged unit hash
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        let r2 = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.upserted, 1, "degraded media unit must be reprocessed");
+        assert_eq!(r2.media_units, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn sweep_unlinks_variant_files() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let mroot = media_root(&root);
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        let file = mroot.join("blog/picpost/h1-480.webp");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"variant").unwrap();
+        fs::remove_dir_all(root.path().join("blog/picpost")).unwrap();
+        reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(!file.exists(), "variant file GC'd with its rows");
+        let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_images")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 }

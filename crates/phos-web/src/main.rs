@@ -28,10 +28,17 @@ async fn main() -> anyhow::Result<()> {
     }
     if ingest_only {
         let renderer = phos_content::kroki::KrokiRenderer::new(cfg.kroki_url.clone());
+        let media = phos_content::media::BunMediaGen {
+            bun: cfg.media_gen_bun.clone(),
+            tool: cfg.media_gen_tool.clone(),
+            ..Default::default()
+        };
         let report = phos_content::reconcile::reconcile(
             &pool,
             &cfg.content_dir,
+            &cfg.media_dir,
             &renderer,
+            &media,
             cfg.asset_base(),
         )
         .await?;
@@ -56,7 +63,10 @@ async fn main() -> anyhow::Result<()> {
         let report = ingest_loop::run_pass(
             cfg.database_url.clone(),
             cfg.content_dir.clone(),
+            cfg.media_dir.clone(),
             cfg.kroki_url.clone(),
+            cfg.media_gen_bun.clone(),
+            cfg.media_gen_tool.clone(),
             cfg.asset_base().to_string(),
         )
         .await;

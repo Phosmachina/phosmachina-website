@@ -11,18 +11,33 @@ const QUIET: Duration = Duration::from_millis(500);
 pub async fn run_pass(
     database_url: String,
     content_dir: PathBuf,
+    media_root: PathBuf,
     kroki_url: String,
+    media_bun: String,
+    media_tool: String,
     asset_base: String,
 ) -> anyhow::Result<ReconcileReport> {
     tokio::task::spawn_blocking(move || {
         let renderer = phos_content::kroki::KrokiRenderer::new(kroki_url);
+        let media = phos_content::media::BunMediaGen {
+            bun: media_bun,
+            tool: media_tool,
+            ..Default::default()
+        };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?
             .block_on(async {
                 let pool = sqlx::PgPool::connect(&database_url).await?;
-                phos_content::reconcile::reconcile(&pool, &content_dir, &renderer, &asset_base)
-                    .await
+                phos_content::reconcile::reconcile(
+                    &pool,
+                    &content_dir,
+                    &media_root,
+                    &renderer,
+                    &media,
+                    &asset_base,
+                )
+                .await
             })
     })
     .await?
@@ -100,7 +115,10 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
 
     let database_url = cfg.database_url.clone();
     let dir = cfg.content_dir.clone();
+    let media_root = cfg.media_dir.clone();
     let kroki = cfg.kroki_url.clone();
+    let media_bun = cfg.media_gen_bun.clone();
+    let media_tool = cfg.media_gen_tool.clone();
     let asset_base = cfg.asset_base().to_string();
     tokio::spawn(async move {
         let _watcher = watcher; // the task owns the watcher: stays alive, no mem::forget
@@ -110,18 +128,22 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
             match run_pass(
                 database_url.clone(),
                 dir.clone(),
+                media_root.clone(),
                 kroki.clone(),
+                media_bun.clone(),
+                media_tool.clone(),
                 asset_base.clone(),
             )
             .await
             {
                 Ok(r) => tracing::info!(
-                    "reconcile: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} failed",
+                    "reconcile: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} media, {} failed",
                     r.scanned,
                     r.upserted,
                     r.unchanged,
                     r.swept,
                     r.diagrams_rendered,
+                    r.media_units,
                     r.failed.len()
                 ),
                 Err(e) => tracing::error!("reconcile pass failed: {e:#}"),
@@ -175,7 +197,10 @@ mod tests {
         let r1 = run_pass(
             url.clone(),
             tmp.path().to_path_buf(),
+            tmp.path().join("media"),
             "http://127.0.0.1:1".into(),
+            "bun".into(),
+            "tools/media-gen.ts".into(),
             String::new(),
         )
         .await
@@ -184,7 +209,10 @@ mod tests {
         let r2 = run_pass(
             url,
             tmp.path().to_path_buf(),
+            tmp.path().join("media"),
             "http://127.0.0.1:1".into(),
+            "bun".into(),
+            "tools/media-gen.ts".into(),
             String::new(),
         )
         .await

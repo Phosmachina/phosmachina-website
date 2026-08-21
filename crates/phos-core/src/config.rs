@@ -7,6 +7,8 @@ pub struct Config {
     pub database_url: String,
     pub content_dir: PathBuf,
     pub media_dir: PathBuf,
+    pub media_gen_bun: String,
+    pub media_gen_tool: String,
     pub kroki_url: String,
     pub bind: SocketAddr,
     pub dev: bool,
@@ -30,7 +32,8 @@ impl Config {
 
     /// Reads configuration through a lookup function so tests never touch
     /// process env. Required: `DATABASE_URL`. Optional with defaults:
-    /// `CONTENT_DIR` (content), `MEDIA_DIR` (media), `KROKI_URL`
+    /// `CONTENT_DIR` (content), `MEDIA_DIR` (media), `MEDIA_GEN_BUN` (bun),
+    /// `MEDIA_GEN_TOOL` (tools/media-gen.ts), `KROKI_URL`
     /// (http://localhost:8000), `PHOS_BIND` (127.0.0.1:3000), `PHOS_DEV` (0),
     /// `PUBLIC_ORIGIN` (http://localhost:3000), `STATIC_ORIGIN` (unset).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
@@ -51,6 +54,8 @@ impl Config {
             media_dir: lookup("MEDIA_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("media")),
+            media_gen_bun: lookup("MEDIA_GEN_BUN").unwrap_or_else(|| "bun".into()),
+            media_gen_tool: lookup("MEDIA_GEN_TOOL").unwrap_or_else(|| "tools/media-gen.ts".into()),
             kroki_url: lookup("KROKI_URL").unwrap_or_else(|| "http://localhost:8000".into()),
             bind,
             dev: lookup("PHOS_DEV").map(|v| v == "1").unwrap_or(false),
@@ -91,6 +96,8 @@ mod tests {
         );
         assert_eq!(cfg.content_dir, PathBuf::from("content"));
         assert_eq!(cfg.media_dir, PathBuf::from("media"));
+        assert_eq!(cfg.media_gen_bun, "bun");
+        assert_eq!(cfg.media_gen_tool, "tools/media-gen.ts");
         assert_eq!(cfg.kroki_url, "http://localhost:8000");
         assert_eq!(cfg.bind, "127.0.0.1:3000".parse::<SocketAddr>().unwrap());
         assert!(!cfg.dev);
@@ -112,12 +119,16 @@ mod tests {
         let mut map = base_map();
         map.push(("CONTENT_DIR", "/tmp/c".into()));
         map.push(("MEDIA_DIR", "/tmp/m".into()));
+        map.push(("MEDIA_GEN_BUN", "/usr/local/bin/bun".into()));
+        map.push(("MEDIA_GEN_TOOL", "/opt/media-gen.ts".into()));
         map.push(("KROKI_URL", "http://kroki:8000".into()));
         map.push(("PHOS_BIND", "0.0.0.0:8080".into()));
         map.push(("PHOS_DEV", "1".into()));
         let cfg = Config::from_lookup(lookup_from(map)).unwrap();
         assert_eq!(cfg.content_dir, PathBuf::from("/tmp/c"));
         assert_eq!(cfg.media_dir, PathBuf::from("/tmp/m"));
+        assert_eq!(cfg.media_gen_bun, "/usr/local/bin/bun");
+        assert_eq!(cfg.media_gen_tool, "/opt/media-gen.ts");
         assert_eq!(cfg.kroki_url, "http://kroki:8000");
         assert_eq!(cfg.bind, "0.0.0.0:8080".parse::<SocketAddr>().unwrap());
         assert!(cfg.dev);
