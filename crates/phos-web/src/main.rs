@@ -1,4 +1,6 @@
 mod app;
+mod lang;
+mod pages;
 mod state;
 
 use phos_core::config::Config;
@@ -46,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    let app = app::build_router(AppState::new(pool, !cfg.dev));
+    let app = app::build_router(AppState::from_config(pool, &cfg));
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!("phos-web listening on http://{}", cfg.bind);
     axum::serve(listener, app)

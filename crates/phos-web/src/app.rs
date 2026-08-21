@@ -1,7 +1,7 @@
-use crate::state::AppState;
+use crate::{pages, state::AppState};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
-use axum::response::{Html, Response};
+use axum::response::Response;
 use tower_http::trace::TraceLayer;
 
 pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
@@ -11,14 +11,6 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
 
 async fn healthz() -> &'static str {
     "ok"
-}
-
-async fn index() -> Html<&'static str> {
-    // Pretty on purpose: the minify middleware's tests rely on comments and
-    // indentation being present in dev mode. NOT a design (spec §2).
-    Html(
-        "<!doctype html>\n<html lang=\"en\">\n  <head>\n    <meta charset=\"utf-8\">\n    <title>Phosmachina</title>\n  </head>\n  <body>\n    <h1>Phosmachina</h1>\n    <!-- NOT a design (spec §2): pages land in plan B3 -->\n    <p>Website skeleton.</p>\n  </body>\n</html>\n",
-    )
 }
 
 /// Spec decision 16: minify every text/html response when not in dev mode.
@@ -57,9 +49,40 @@ async fn minify_html_mw(State(state): State<AppState>, request: Request, next: N
 }
 
 pub fn build_router(state: AppState) -> axum::Router {
-    axum::Router::<AppState>::new()
-        .route("/", axum::routing::get(index))
+    // `mut` is only exercised by the #[cfg(test)] fixture route below.
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut router = axum::Router::<AppState>::new()
+        .route("/", axum::routing::get(pages::root))
+        .route("/fr", axum::routing::get(pages::home))
+        .route("/fr/", axum::routing::get(pages::home))
+        .route("/en", axum::routing::get(pages::home))
+        .route("/en/", axum::routing::get(pages::home))
+        .route("/fr/blog", axum::routing::get(pages::blog_list))
+        .route("/en/blog", axum::routing::get(pages::blog_list))
+        .route("/fr/blog/tag/{tag}", axum::routing::get(pages::blog_tag))
+        .route("/en/blog/tag/{tag}", axum::routing::get(pages::blog_tag))
+        .route("/fr/blog/{slug}", axum::routing::get(pages::blog_unit))
+        .route("/en/blog/{slug}", axum::routing::get(pages::blog_unit))
+        .route("/fr/docs", axum::routing::get(pages::docs_list))
+        .route("/en/docs", axum::routing::get(pages::docs_list))
+        .route("/fr/docs/{slug}", axum::routing::get(pages::docs_unit))
+        .route("/en/docs/{slug}", axum::routing::get(pages::docs_unit))
+        .route("/fr/art", axum::routing::get(pages::art_list))
+        .route("/en/art", axum::routing::get(pages::art_list))
         .route("/healthz", axum::routing::get(healthz))
+        .fallback(pages::fallback_404);
+    // The B1 placeholder index is gone; the minify middleware contract keeps
+    // its own fixture instead. NOT a design (spec §2).
+    #[cfg(test)]
+    {
+        router = router.route(
+            "/__minify_fixture",
+            axum::routing::get(|| async {
+                axum::response::Html("  <p>pretty</p>  \n<!-- keep me out -->  ")
+            }),
+        );
+    }
+    router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             minify_html_mw,
@@ -76,8 +99,15 @@ mod tests {
     use tower::ServiceExt; // for oneshot
 
     async fn get(path: &str, minify: bool) -> axum::response::Response {
-        let state = AppState::new(fake_pool(), minify);
-        build_router(state)
+        let cfg = phos_core::config::Config::from_lookup(|k| match k {
+            "DATABASE_URL" => {
+                Some("postgres://phos:password@localhost:5432/phosmachina_test".into())
+            }
+            "PHOS_DEV" => Some(if minify { "0" } else { "1" }.into()),
+            _ => None,
+        })
+        .unwrap();
+        build_router(AppState::from_config(fake_pool(), &cfg))
             .oneshot(
                 axum::http::Request::builder()
                     .uri(path)
@@ -89,9 +119,9 @@ mod tests {
     }
 
     fn fake_pool() -> sqlx::PgPool {
-        // Router layout doesn't touch the DB for /healthz and /; tests use a
-        // disconnected pool — connecting is not required until DB integration
-        // tests (see ignored tests below).
+        // Router layout doesn't touch the DB for /healthz and the minify
+        // fixture; tests use a disconnected pool — connecting is not required
+        // until DB integration tests (see ignored tests below).
         sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/phosmachina_test")
             .unwrap()
     }
@@ -105,22 +135,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn root_serves_pretty_html_in_dev_mode() {
-        let res = get("/", false).await;
+    async fn fixture_serves_pretty_html_in_dev_mode() {
+        let res = get("/__minify_fixture", false).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
             .await
             .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("Phosmachina"));
-        assert!(html.contains("NOT a design"));
+        assert!(html.contains("pretty"));
         assert!(html.contains("<!--")); // comments kept when minify is off
     }
 
     #[tokio::test]
-    async fn root_serves_minified_html_when_enabled() {
+    async fn fixture_serves_minified_html_when_enabled() {
         let pretty = {
-            let res = get("/", false).await;
+            let res = get("/__minify_fixture", false).await;
             std::str::from_utf8(
                 &axum::body::to_bytes(res.into_body(), 64 * 1024)
                     .await
@@ -129,15 +158,172 @@ mod tests {
             .unwrap()
             .to_string()
         };
-        let res = get("/", true).await;
+        let res = get("/__minify_fixture", true).await;
         assert_eq!(res.status(), StatusCode::OK);
         let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
             .await
             .unwrap();
         let html = std::str::from_utf8(&body).unwrap();
-        assert!(html.contains("Phosmachina"));
+        assert!(html.contains("pretty"));
         assert!(!html.contains("<!--")); // comments stripped (spec decision 16)
         assert!(html.len() < pretty.len());
+    }
+
+    async fn seed_unit(
+        pool: &sqlx::PgPool,
+        kind: &str,
+        slug: &str,
+        lang: &str,
+        title: &str,
+        day: u32,
+        tags: &[&str],
+        draft: bool,
+    ) {
+        use phos_content::store::{UnitToStore, upsert_unit};
+        let tags: Vec<String> = tags.iter().map(|s| s.to_string()).collect();
+        upsert_unit(
+            pool,
+            &UnitToStore {
+                // The lang suffix keeps the fr and en seeds of one slug from
+                // colliding on the units.source_path UNIQUE key (the brief's
+                // `{kind}/{slug}/index.md` made the second upsert overwrite
+                // the first, so /fr/blog never listed the French post).
+                source_path: &format!("{kind}/{slug}/index.{lang}.md"),
+                kind,
+                slug,
+                lang,
+                title,
+                published_at: chrono::NaiveDate::from_ymd_opt(2026, 8, day).unwrap(),
+                tags: &tags,
+                draft,
+                content_hash: &format!("h{slug}{lang}"),
+                rendered_html: &format!("<p>body of {title}</p>"),
+                body_source: title,
+                diagram_hashes: &[],
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    }
+
+    fn test_state(pool: sqlx::PgPool) -> AppState {
+        AppState::from_config(
+            pool,
+            &phos_core::config::Config::from_lookup(|k| match k {
+                "DATABASE_URL" => Some("postgres://x/x".to_string()),
+                // Dev mode: pages serve pretty HTML so body assertions see
+                // the template output verbatim (minify-html rewrites
+                // attribute quoting, which would break e.g. `lang="en"`).
+                "PHOS_DEV" => Some("1".to_string()),
+                _ => None,
+            })
+            .unwrap(),
+        )
+    }
+
+    fn req_uri(uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    async fn body_str(res: axum::response::Response) -> String {
+        std::str::from_utf8(
+            &axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap(),
+        )
+        .unwrap()
+        .to_string()
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn pages_serve_fr_and_en_with_drafts_hidden() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        for t in [
+            "DELETE FROM unit_diagrams",
+            "DELETE FROM units",
+            "DELETE FROM diagrams",
+        ] {
+            sqlx::query(t).execute(&pool).await.unwrap();
+        }
+        seed_unit(
+            &pool,
+            "blog",
+            "hello",
+            "fr",
+            "Salut le monde",
+            17,
+            &["rust"],
+            false,
+        )
+        .await;
+        seed_unit(
+            &pool,
+            "blog",
+            "hello",
+            "en",
+            "Hello world",
+            17,
+            &["rust"],
+            false,
+        )
+        .await;
+        seed_unit(&pool, "blog", "wip", "fr", "WIP", 18, &[], true).await;
+
+        let app = build_router(test_state(pool));
+        let get = |uri: &'static str| {
+            let app = app.clone();
+            async move { app.oneshot(req_uri(uri)).await.unwrap() }
+        };
+
+        let res = get("/").await;
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert_eq!(res.headers().get("location").unwrap(), "/fr/");
+
+        let res = get("/fr/blog").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_str(res).await;
+        assert!(body.contains("Salut le monde"));
+        assert!(!body.contains("WIP"), "drafts never listed");
+
+        let res = get("/en/blog/hello").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_str(res).await;
+        assert!(body.contains("Hello world"));
+        assert!(body.contains("lang=\"en\""));
+
+        assert_eq!(get("/fr/blog/wip").await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(get("/en/blog/hello").await.status(), StatusCode::OK);
+        assert_eq!(
+            get("/de/blog").await.status(),
+            StatusCode::NOT_FOUND,
+            "unknown prefix"
+        );
+        assert_eq!(get("/fr/blog/nope").await.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn root_honours_accept_language() {
+        let pool = sqlx::PgPool::connect_lazy(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+        let app = build_router(test_state(pool));
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .header("accept-language", "en-CA,en;q=0.9")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.headers().get("location").unwrap(), "/en/");
     }
 
     #[tokio::test]

@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="{{ ui.lang_code }}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}Phosmachina{% endblock %}</title>
+  <link rel="stylesheet" href="{{ ui.asset_base }}/static/main.css">
+</head>
+<body>
+  <nav aria-label="lang">
+    <a href="{{ ui.prefix }}/" hreflang="fr">fr</a>
+    <a href="{{ ui.alt_prefix }}/" hreflang="en">en</a>
+  </nav>
+  <main id="main">{% block content %}{% endblock %}</main>
+  <footer><p>Phosmachina</p></footer>
+</body>
+</html>

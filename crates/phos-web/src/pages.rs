@@ -1,0 +1,330 @@
+//! SSR page handlers: Askama templates + phos-content read queries.
+
+use crate::lang::{Lang as PathLang, negotiate_lang, nice_date};
+use crate::state::AppState;
+use askama::Template;
+use axum::extract::{Path, State};
+use axum::http::{StatusCode, header};
+use axum::response::{Html, IntoResponse, Response};
+use phos_content::queries;
+use phos_core::Lang;
+
+/// axum 0.8 requires handler error types to implement `IntoResponse`;
+/// `anyhow::Error` does not. This wrapper keeps `?` ergonomics via
+/// `From<anyhow::Error>` and turns failures into a plain 500.
+pub struct ServerError(anyhow::Error);
+
+impl From<anyhow::Error> for ServerError {
+    fn from(e: anyhow::Error) -> Self {
+        Self(e)
+    }
+}
+
+impl From<sqlx::Error> for ServerError {
+    fn from(e: sqlx::Error) -> Self {
+        Self(e.into())
+    }
+}
+
+impl From<askama::Error> for ServerError {
+    fn from(e: askama::Error) -> Self {
+        Self(e.into())
+    }
+}
+
+impl IntoResponse for ServerError {
+    fn into_response(self) -> Response {
+        tracing::error!("page handler failed: {:#}", self.0);
+        (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
+    }
+}
+
+pub struct Ui {
+    #[allow(dead_code)] // consumed by Tasks 4-8 (feed, search, JSON-LD)
+    pub lang: Lang,
+    pub prefix: &'static str,
+    pub lang_code: &'static str,
+    pub alt_prefix: &'static str,
+    pub asset_base: String,
+    #[allow(dead_code)] // consumed by Tasks 4-8 (feed, search, JSON-LD)
+    pub public_origin: String,
+}
+
+impl Ui {
+    pub fn new(lang: Lang, state: &AppState) -> Self {
+        let (prefix, lang_code, alt_prefix) = match lang {
+            Lang::Fr => ("/fr", "fr", "/en"),
+            Lang::En => ("/en", "en", "/fr"),
+        };
+        Ui {
+            lang,
+            prefix,
+            lang_code,
+            alt_prefix,
+            asset_base: state.asset_base.clone(),
+            public_origin: state.public_origin.clone(),
+        }
+    }
+}
+
+/// Minimal per-page i18n wording (identity comes later via POC ports).
+pub struct Texts {
+    pub recent: String,
+    pub section: String,
+    pub empty: String,
+    pub not_found: String,
+    pub translation: String,
+    #[allow(dead_code)] // consumed by Tasks 4-8 (search box)
+    pub search_placeholder: String,
+}
+
+impl Texts {
+    pub fn for_lang(lang: &Lang) -> Self {
+        match lang {
+            Lang::Fr => Texts {
+                recent: "Derniers billets".into(),
+                section: "Blog".into(),
+                empty: "Rien ici pour l'instant.".into(),
+                not_found: "Page introuvable.".into(),
+                translation: "Lire en anglais".into(),
+                search_placeholder: "Rechercher…".into(),
+            },
+            Lang::En => Texts {
+                recent: "Recent posts".into(),
+                section: "Blog".into(),
+                empty: "Nothing here yet.".into(),
+                not_found: "Page not found.".into(),
+                translation: "Read in French".into(),
+                search_placeholder: "Search…".into(),
+            },
+        }
+    }
+}
+
+pub struct CardView {
+    pub slug: String,
+    pub title: String,
+    pub date: String,
+    pub iso: String,
+    pub tags: Vec<String>,
+}
+
+fn cards(units: Vec<queries::UnitCard>, lang: &Lang) -> Vec<CardView> {
+    units
+        .into_iter()
+        .map(|u| CardView {
+            date: nice_date(&u.published_at, lang),
+            iso: u.published_at.to_string(),
+            slug: u.slug,
+            title: u.title,
+            tags: u.tags,
+        })
+        .collect()
+}
+
+#[derive(Template)]
+#[template(path = "home.html")]
+pub struct HomePage {
+    ui: Ui,
+    t: Texts,
+    posts: Vec<CardView>,
+}
+
+pub async fn home(State(state): State<AppState>, lang: PathLang) -> Result<Response, ServerError> {
+    let posts_raw = queries::list_published(&state.pool, "blog", lang.as_str(), None, 5).await?;
+    Ok(Html(
+        HomePage {
+            ui: Ui::new(lang, &state),
+            t: Texts::for_lang(&lang),
+            posts: cards(posts_raw, &lang),
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
+#[derive(Template)]
+#[template(path = "section_list.html")]
+pub struct SectionPage {
+    ui: Ui,
+    t: Texts,
+    kind: String,
+    units: Vec<CardView>,
+}
+
+pub async fn section_list_inner(
+    state: AppState,
+    kind: String,
+    tag: Option<String>,
+    lang: Lang,
+) -> Result<Response, ServerError> {
+    let (t_section, empty) = match &lang {
+        Lang::Fr => (
+            match kind.as_str() {
+                "blog" => "Blog",
+                "docs" => "Docs",
+                _ => "Art",
+            }
+            .to_string(),
+            "Rien ici pour l'instant.".to_string(),
+        ),
+        Lang::En => (
+            match kind.as_str() {
+                "blog" => "Blog",
+                "docs" => "Docs",
+                _ => "Art",
+            }
+            .to_string(),
+            "Nothing here yet.".to_string(),
+        ),
+    };
+    let mut texts = Texts::for_lang(&lang);
+    texts.section = t_section;
+    texts.empty = empty;
+    let units_raw =
+        queries::list_published(&state.pool, &kind, lang.as_str(), tag.as_deref(), 1000).await?;
+    Ok(Html(
+        SectionPage {
+            ui: Ui::new(lang, &state),
+            t: texts,
+            kind: kind.clone(),
+            units: cards(units_raw, &lang),
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
+// Thin route wrappers — kind baked in, tag from the path when present:
+pub async fn blog_list(State(s): State<AppState>, l: PathLang) -> Result<Response, ServerError> {
+    section_list_inner(s, "blog".into(), None, l).await
+}
+pub async fn docs_list(State(s): State<AppState>, l: PathLang) -> Result<Response, ServerError> {
+    section_list_inner(s, "docs".into(), None, l).await
+}
+pub async fn art_list(State(s): State<AppState>, l: PathLang) -> Result<Response, ServerError> {
+    section_list_inner(s, "art".into(), None, l).await
+}
+pub async fn blog_tag(
+    State(s): State<AppState>,
+    Path(tag): Path<String>,
+    l: PathLang,
+) -> Result<Response, ServerError> {
+    section_list_inner(s, "blog".into(), Some(tag), l).await
+}
+
+pub struct UnitView {
+    pub title: String,
+    pub date: String,
+    pub iso: String,
+    pub tags: Vec<String>,
+    pub body: String,
+}
+
+#[derive(Template)]
+#[template(path = "unit.html")]
+pub struct UnitPage {
+    ui: Ui,
+    t: Texts,
+    u: UnitView,
+    alt_url: Option<String>,
+    alt_code: &'static str,
+}
+
+pub async fn unit_page_inner(
+    state: AppState,
+    kind: &str,
+    slug: String,
+    lang: Lang,
+) -> Result<Response, ServerError> {
+    let Some(u) = queries::get_published(&state.pool, kind, &slug, lang.as_str()).await? else {
+        return Ok(not_found(&state, lang).into_response());
+    };
+    let other = match lang {
+        Lang::Fr => Lang::En,
+        Lang::En => Lang::Fr,
+    };
+    let alt_url = queries::published_exists(&state.pool, kind, &slug, other.as_str())
+        .await?
+        .then(|| format!("{}/{kind}/{slug}", crate::lang::prefix(&other)));
+    let view = UnitView {
+        date: nice_date(&u.published_at, &lang),
+        iso: u.published_at.to_string(),
+        title: u.title,
+        tags: u.tags,
+        body: u.rendered_html,
+    };
+    Ok(Html(
+        UnitPage {
+            ui: Ui::new(lang, &state),
+            t: Texts::for_lang(&lang),
+            u: view,
+            alt_url,
+            alt_code: other.as_str(),
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
+pub async fn blog_unit(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    l: PathLang,
+) -> Result<Response, ServerError> {
+    unit_page_inner(s, "blog", slug, l).await
+}
+pub async fn docs_unit(
+    State(s): State<AppState>,
+    Path(slug): Path<String>,
+    l: PathLang,
+) -> Result<Response, ServerError> {
+    unit_page_inner(s, "docs", slug, l).await
+}
+
+/// Owner decision 2026-08-21: / redirects by Accept-Language, default fr.
+/// 302 (not 307/301): the negotiation result may change with the client.
+/// axum 0.8 exposes no public 302 Redirect constructor (`temporary` is 307,
+/// `to` is 303), so the status + Location header are emitted directly.
+pub async fn root(headers: axum::http::HeaderMap) -> Response {
+    let lang = negotiate_lang(
+        headers
+            .get(header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let target = format!("{}/", crate::lang::prefix(&lang));
+    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+}
+
+#[derive(Template)]
+#[template(path = "404.html")]
+pub struct NotFoundPage {
+    ui: Ui,
+    t: Texts,
+}
+
+pub fn not_found(state: &AppState, lang: Lang) -> Response {
+    (
+        StatusCode::NOT_FOUND,
+        Html(
+            NotFoundPage {
+                ui: Ui::new(lang, state),
+                t: Texts::for_lang(&lang),
+            }
+            .render()
+            .unwrap_or_else(|_| "404".into()),
+        ),
+    )
+        .into_response()
+}
+
+/// Global fallback: parse the language from the URI prefix, default fr.
+pub async fn fallback_404(State(state): State<AppState>, req: axum::extract::Request) -> Response {
+    let path = req.uri().path().to_string();
+    let lang = if path.starts_with("/en") {
+        Lang::En
+    } else {
+        Lang::Fr
+    };
+    not_found(&state, lang)
+}
