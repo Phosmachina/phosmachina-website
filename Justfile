@@ -36,8 +36,22 @@ db-reset:
 check:
     cargo check --workspace
 
-test:
+# Full test suite: Rust workspace (Docker-free) + frontend + tools (bun)
+test: test-rust test-frontend test-tools
+
+test-rust:
     cargo test --workspace
+
+# bun lives off the non-interactive PATH on this host (see build-assets)
+test-frontend:
+    cd frontend && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun run test
+
+test-tools:
+    cd tools && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun test
+
+# End-to-end: real server + test DB + temp content/media (needs dev-infra + db-reset)
+e2e:
+    bash scripts/e2e.sh
 
 # DB-backed integration tests (requires `just dev-infra && just db-reset`)
 test-integration:

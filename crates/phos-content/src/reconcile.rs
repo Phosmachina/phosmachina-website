@@ -447,6 +447,38 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn missing_lang_is_a_per_unit_failure_with_a_named_message() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("blog/nolang");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("index.md"),
+            "+++\ntitle = \"T\"\ndate = 2026-08-21\n+++\n\nno lang\n",
+        )
+        .unwrap();
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.failed.len(), 1);
+        assert!(
+            report.failed[0]
+                .1
+                .contains("`lang` missing from front-matter"),
+            "got: {:?}",
+            report.failed[0].1
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
     async fn second_run_is_unchanged_and_skips_renderer() {
         let pool = pool().await;
         let root = TempDir::new().unwrap();

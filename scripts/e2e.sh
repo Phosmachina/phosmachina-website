@@ -1,0 +1,138 @@
+#!/usr/bin/env bash
+# End-to-end verification over a real server (B3 capstone, extended for
+# plan C: media pipeline). Requires: postgres test db (just dev-infra &&
+# just db-reset), cargo, bun at BUN. Never touches the dev content dir.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BUN="/home/michel/.bun/bin/bun"
+DB_URL="postgres://phos:password@localhost:5432/phosmachina_test"
+PORT=3999
+BASE="http://127.0.0.1:$PORT"
+
+WORK="$(mktemp -d /tmp/phos-e2e.XXXXXX)"   # /tmp: no spaces in paths
+CONTENT="$WORK/content"; MEDIA="$WORK/media"
+SERVER_PID=""
+cleanup() {
+  [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null || true
+  rm -rf "$WORK"
+}
+trap cleanup EXIT
+
+fail() { echo "E2E FAIL: $*" >&2; exit 1; }
+ok()   { echo "ok: $*"; }
+poll_until() { # poll_until <max-seconds> <desc> <cmd...>
+  local n="$1" desc="$2"; shift 2
+  for _ in $(seq 1 "$n"); do if "$@" >/dev/null 2>&1; then return 0; fi; sleep 1; done
+  fail "timeout: $desc"
+}
+code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
+# gone <url>: 404 predicate as a helper — "$(code ...)" inline in a poll_until
+# argument list would be expanded ONCE (bash command substitution happens at
+# invocation), freezing the pre-sweep 200 and deadlocking the poll.
+gone() { [ "$(code "$1")" = "404" ]; }
+dirempty() { [ -z "$(ls -A "$1" 2>/dev/null)" ]; }
+
+# --- fixtures ---------------------------------------------------------------
+"$BUN" "$ROOT/tools/fixture.ts" "$WORK/pic.png" 2000 1000
+mkdir -p "$CONTENT/blog/post-fr/assets" "$CONTENT/blog/bilingue/assets"
+cp "$WORK/pic.png" "$CONTENT/blog/post-fr/assets/pic.png"
+cp "$WORK/pic.png" "$CONTENT/blog/bilingue/assets/pic.png"
+cat > "$CONTENT/blog/post-fr/index.md" <<'EOF'
++++
+title = "Billet image"
+lang = "fr"
+date = 2026-08-21
++++
+
+![un coucher de soleil](assets/pic.png)
+EOF
+cat > "$CONTENT/blog/bilingue/index.fr.md" <<'EOF'
++++
+title = "Bilingue FR"
+date = 2026-08-21
++++
+
+![soleil](assets/pic.png)
+EOF
+cat > "$CONTENT/blog/bilingue/index.en.md" <<'EOF'
++++
+title = "Bilingual EN"
+lang = "en"
+date = 2026-08-21
++++
+
+![sun](assets/pic.png)
+EOF
+
+# --- boot --------------------------------------------------------------------
+cd "$ROOT"
+DATABASE_URL="$DB_URL" CONTENT_DIR="$CONTENT" MEDIA_DIR="$MEDIA" \
+KROKI_URL="http://127.0.0.1:1" PHOS_BIND="127.0.0.1:$PORT" PHOS_DEV=1 \
+MEDIA_GEN_BUN="$BUN" MEDIA_GEN_TOOL="$ROOT/tools/media-gen.ts" \
+  cargo run -q -p phos-web > "$WORK/server.log" 2>&1 &
+SERVER_PID=$!
+poll_until 60 "server did not come up ($(tail -5 "$WORK/server.log"))" \
+  curl -fsS "$BASE/healthz"
+ok "server up, healthz 200"
+
+# --- pages & media -----------------------------------------------------------
+[ "$(code "$BASE/")" = "302" ] || fail "root not 302"
+curl -sI "$BASE/" | grep -qi '^vary: accept-language' || fail "root missing Vary"
+ok "root 302 + Vary"
+
+PAGE="$WORK/page.html"
+curl -fsS "$BASE/fr/blog/post-fr" > "$PAGE" || fail "unit page"
+grep -q '<picture>' "$PAGE" || fail "no <picture> in $(head -c 400 "$PAGE")"
+VURL="$(grep -o '/m/blog/post-fr/[0-9a-f]*-480[.]webp' "$PAGE" | head -1)"
+[ -n "$VURL" ] || fail "no /m variant URL in page"
+curl -fsS "$BASE$VURL" > "$WORK/variant.webp" || fail "variant $VURL not served"
+[ -s "$WORK/variant.webp" ] || fail "variant empty"
+curl -sI "$BASE$VURL" | grep -qi '^cache-control: public, max-age=31536000, immutable' || fail "variant not immutable"
+curl -sI "$BASE$VURL" | grep -qi '^x-content-type-options: nosniff' || fail "variant missing nosniff"
+ok "picture + /m variant served immutable"
+
+grep -q 'src="/c/blog/post-fr/assets/pic.png"' "$PAGE" || fail "no /c fallback img"
+[ "$(curl -s -o /dev/null -w '%{http_code}' -H 'Range: bytes=0-1' "$BASE/c/blog/post-fr/assets/pic.png")" = "206" ] \
+  || fail "/c range request"
+curl -sI "$BASE/c/blog/post-fr/assets/pic.png" | grep -qi '^cache-control: public, max-age=3600' || fail "/c cache-control"
+ok "/c fallback + range + cache"
+
+# bilingual cross-link (B3 final-review residual pin)
+curl -fsS "$BASE/fr/blog/bilingue" > "$WORK/bi.html" || fail "bilingual fr page"
+grep -q 'href="/en/blog/bilingue" rel="alternate" hreflang="en"' "$WORK/bi.html" \
+  || fail "no translation link ($(grep -o 'hreflang="en"[^>]*' "$WORK/bi.html" | head -2))"
+ok "bilingual translation link"
+
+curl -fsS "$BASE/fr/search?q=image" | grep -q "Billet" || fail "search"
+curl -fsS "$BASE/fr/blog/feed.xml" | grep -q "<?xml" || fail "feed"
+ok "search + feed"
+
+# --- watcher: live publish + delete sweep -------------------------------------
+mkdir -p "$CONTENT/blog/live-unit"
+cat > "$CONTENT/blog/live-unit/index.md" <<'EOF'
++++
+title = "Live"
+lang = "fr"
+date = 2026-08-21
++++
+
+En direct.
+EOF
+poll_until 20 "watcher did not ingest live unit" curl -fsS "$BASE/fr/blog/live-unit"
+ok "watcher live publish"
+
+rm -rf "$CONTENT/blog/post-fr"
+poll_until 20 "sweep did not 404 deleted unit" \
+  gone "$BASE/fr/blog/post-fr"
+poll_until 20 "variant files survived sweep" dirempty "$MEDIA/blog/post-fr"
+ok "delete sweep + media file GC"
+
+# --- SIGTERM graceful drain ----------------------------------------------------
+kill -TERM "$SERVER_PID"
+for _ in $(seq 1 20); do kill -0 "$SERVER_PID" 2>/dev/null || break; sleep 1; done
+grep -q "shutdown signal received" "$WORK/server.log" || fail "no graceful-shutdown log"
+SERVER_PID=""
+ok "SIGTERM graceful shutdown"
+
+echo "E2E PASS"
