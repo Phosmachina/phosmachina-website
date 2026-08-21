@@ -71,3 +71,27 @@ it and reingest to rebuild). Pages render `<picture>` with the original
 `bun tools/media-gen.ts` spawn per reconcile pass; if it fails, images
 degrade to `/c/` and retry on the next pass. `just media-build` regenerates
 the whole tree in bulk.
+
+## Deployment (decision 20: build on the server)
+
+On the server (docker + a git checkout of this repo):
+
+1. `cd deploy && cp .env.example .env` — set `POSTGRES_PASSWORD` (twice:
+   once for the container, once inside `DATABASE_URL`), and the
+   `PUBLIC_ORIGIN`/`STATIC_ORIGIN` pair.
+2. Prepare the content/media bind mounts and hand them to the container's
+   uid: `mkdir -p ../content ../media && sudo chown -R 1000:1000 ../content ../media`
+   (the image runs as non-root uid 1000).
+3. `docker compose up -d --build` — first build takes minutes (cargo-chef
+   caches dependency layers; later builds are warm), then the app migrates,
+   scans, and serves.
+4. Point the external reverse proxy at `127.0.0.1:3000` for **both**
+   `phosmachina.com` and `static.phosmachina.com` (Host-based dispatch,
+   decision 17).
+
+Updates: `git pull && docker compose build && docker compose up -d` —
+unchanged content hash-matches and redeploys warm. Reingest without a
+restart: `docker compose kill -s HUP app`. A self-hosted Forgejo (git +
+container registry) replaces the manual flow later.
+
+Logs: `docker compose logs -f app`.

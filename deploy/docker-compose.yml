@@ -1,0 +1,65 @@
+# Production stack (spec §11, decision 20: the server builds the image).
+# Up:   cp .env.example .env && edit, then `docker compose up -d --build`
+# Update: git pull && docker compose build && docker compose up -d
+# Reingest without restart: docker compose kill -s HUP app
+services:
+  app:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: phosmachina-app
+    env_file: .env
+    ports:
+      # Loopback only: the external reverse proxy terminates TLS on this
+      # host and forwards both phosmachina.com and static.phosmachina.com
+      # here (decision 17/20). Change if the proxy lives elsewhere.
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - ../content:/app/content
+      - ../media:/app/media
+    restart: unless-stopped
+    stop_grace_period: 20s
+    depends_on:
+      postgres:
+        condition: service_healthy
+      kroki:
+        condition: service_started
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 15
+
+  kroki:
+    image: yuzutech/kroki
+    restart: unless-stopped
+    environment:
+      KROKI_LISTEN: "0.0.0.0:8000"
+      KROKI_MERMAID_HOST: kroki-mermaid
+      KROKI_MERMAID_PORT: "8002"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:8000/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    depends_on:
+      - kroki-mermaid
+
+  kroki-mermaid:
+    image: yuzutech/kroki-mermaid
+    restart: unless-stopped
+    expose:
+      - "8002"
+
+volumes:
+  pg_data:

@@ -3,6 +3,7 @@
 /media
 /dist
 .env
+deploy/.env
 .superpowers/
 frontend/dist/*
 !frontend/dist/.gitkeep
