@@ -1,0 +1,36 @@
+---
+source: crates/phos-web/src/pages.rs
+expression: html
+---
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Phosmachina</title>
+  <link rel="stylesheet" href="/static/main.css">
+</head>
+<body>
+  <nav aria-label="lang">
+    <a href="/fr/" hreflang="fr">fr</a>
+    <a href="/en/" hreflang="en">en</a>
+  </nav>
+  <form method="get" action="/fr/search"><input type="search" name="q" placeholder="Rechercher…"></form>
+  <main id="main">
+<h1>Recherche</h1>
+<form method="get" action="/fr/search">
+  <input type="search" name="q" value="vaches" placeholder="Rechercher…">
+  <button type="submit">Go</button>
+</form>
+
+<ul>
+
+  <li><a href="/fr/blog/fr-post">Les vaches courent</a>
+      <time datetime="2026-08-01">1 août 2026</time></li>
+
+</ul>
+
+</main>
+  <footer><p>Phosmachina</p></footer>
+</body>
+</html>

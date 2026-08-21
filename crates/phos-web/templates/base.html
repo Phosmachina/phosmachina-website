@@ -11,6 +11,7 @@
     <a href="{{ ui.prefix }}/" hreflang="{{ ui.lang_code }}">{{ ui.lang_code }}</a>
     <a href="{{ ui.alt_prefix }}/" hreflang="{{ ui.alt_lang_code }}">{{ ui.alt_lang_code }}</a>
   </nav>
+  <form method="get" action="{{ ui.prefix }}/search"><input type="search" name="q" placeholder="{{ t.search_placeholder }}"></form>
   <main id="main">{% block content %}{% endblock %}</main>
   <footer><p>Phosmachina</p></footer>
 </body>

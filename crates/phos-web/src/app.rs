@@ -69,6 +69,8 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/en/docs/{slug}", axum::routing::get(pages::docs_unit))
         .route("/fr/art", axum::routing::get(pages::art_list))
         .route("/en/art", axum::routing::get(pages::art_list))
+        .route("/fr/search", axum::routing::get(pages::search_page))
+        .route("/en/search", axum::routing::get(pages::search_page))
         .route("/healthz", axum::routing::get(healthz))
         .fallback(pages::fallback_404);
     // The B1 placeholder index is gone; the minify middleware contract keeps
@@ -329,6 +331,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.headers().get("location").unwrap(), "/en/");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn search_page_finds_and_filters() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        for t in [
+            "DELETE FROM unit_diagrams",
+            "DELETE FROM units",
+            "DELETE FROM diagrams",
+        ] {
+            sqlx::query(t).execute(&pool).await.unwrap();
+        }
+        seed_unit(
+            &pool,
+            "blog",
+            "fr-post",
+            "fr",
+            "Les vaches courent",
+            1,
+            &[],
+            false,
+        )
+        .await;
+        seed_unit(
+            &pool,
+            "blog",
+            "en-post",
+            "en",
+            "Cows running",
+            2,
+            &[],
+            false,
+        )
+        .await;
+        let app = build_router(test_state(pool));
+
+        let res = app.clone().oneshot(req_uri("/fr/search")).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body = body_str(res).await;
+        assert!(body.contains("<form"), "empty q renders the form");
+        assert!(!body.contains("vaches"));
+
+        let res = app
+            .clone()
+            .oneshot(req_uri("/fr/search?q=vaches"))
+            .await
+            .unwrap();
+        let body = body_str(res).await;
+        assert!(body.contains("Les vaches courent"), "fr query hits fr unit");
+        assert!(
+            !body.contains("Cows running"),
+            "stemming keeps it lang-scoped here"
+        );
+
+        let res = app.oneshot(req_uri("/en/search?q=running")).await.unwrap();
+        let body = body_str(res).await;
+        assert!(body.contains("Cows running"));
     }
 
     #[tokio::test]

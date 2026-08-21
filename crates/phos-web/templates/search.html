@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>{{ t.search_title }}</h1>
+<form method="get" action="{{ ui.prefix }}/search">
+  <input type="search" name="q" value="{{ q }}" placeholder="{{ t.search_placeholder }}">
+  <button type="submit">{{ t.search_go }}</button>
+</form>
+{% if !q.is_empty() %}
+<ul>
+{% for hit in hits %}
+  <li><a href="{{ ui.prefix }}/{{ hit.kind }}/{{ hit.slug }}">{{ hit.title }}</a>
+      <time datetime="{{ hit.iso }}">{{ hit.date }}</time></li>
+{% else %}
+  <li>{{ t.search_none }}</li>
+{% endfor %}
+</ul>
+{% endif %}
+{% endblock %}

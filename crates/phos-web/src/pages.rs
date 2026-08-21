@@ -3,7 +3,7 @@
 use crate::lang::{Lang as PathLang, negotiate_lang, nice_date};
 use crate::state::AppState;
 use askama::Template;
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use phos_content::queries;
@@ -76,8 +76,10 @@ pub struct Texts {
     pub empty: String,
     pub not_found: String,
     pub translation: String,
-    #[allow(dead_code)] // consumed by Tasks 4-8 (search box)
     pub search_placeholder: String,
+    pub search_title: String,
+    pub search_go: String,
+    pub search_none: String,
 }
 
 impl Texts {
@@ -90,6 +92,9 @@ impl Texts {
                 not_found: "Page introuvable.".into(),
                 translation: "Lire en anglais".into(),
                 search_placeholder: "Rechercher…".into(),
+                search_title: "Recherche".into(),
+                search_go: "Go".into(),
+                search_none: "Aucun résultat.".into(),
             },
             Lang::En => Texts {
                 recent: "Recent posts".into(),
@@ -98,6 +103,9 @@ impl Texts {
                 not_found: "Page not found.".into(),
                 translation: "Read in French".into(),
                 search_placeholder: "Search…".into(),
+                search_title: "Search".into(),
+                search_go: "Go".into(),
+                search_none: "No results.".into(),
             },
         }
     }
@@ -298,6 +306,61 @@ pub async fn root(headers: axum::http::HeaderMap) -> Response {
     (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
 }
 
+#[derive(serde::Deserialize, Default)]
+pub struct SearchQuery {
+    pub q: Option<String>,
+}
+
+pub struct HitView {
+    pub kind: String,
+    pub slug: String,
+    pub title: String,
+    pub date: String,
+    pub iso: String,
+}
+
+#[derive(Template)]
+#[template(path = "search.html")]
+pub struct SearchPage {
+    ui: Ui,
+    t: Texts,
+    q: String,
+    hits: Vec<HitView>,
+}
+
+pub async fn search_page(
+    State(state): State<AppState>,
+    Query(q): Query<SearchQuery>,
+    lang: PathLang,
+) -> Result<Response, ServerError> {
+    let q_raw = q.q.unwrap_or_default().trim().to_string();
+    let hits = if q_raw.is_empty() {
+        Vec::new()
+    } else {
+        queries::search(&state.pool, &q_raw, Some(lang.as_str())).await?
+    };
+    let hits = hits
+        .into_iter()
+        .map(|h| HitView {
+            kind: h.kind,
+            slug: h.slug,
+            title: h.title,
+            date: nice_date(&h.published_at, &lang),
+            iso: h.published_at.to_string(),
+        })
+        .collect();
+    Ok(Html(
+        SearchPage {
+            ui: Ui::new(lang, &state),
+            t: Texts::for_lang(&lang),
+            q: q_raw,
+            hits,
+        }
+        .render()?,
+    )
+    .into_response())
+}
+
 #[derive(Template)]
 #[template(path = "404.html")]
 pub struct NotFoundPage {
@@ -329,4 +392,61 @@ pub async fn fallback_404(State(state): State<AppState>, req: axum::extract::Req
         Lang::Fr
     };
     not_found(&state, lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn extract_q(uri: &str) -> Option<String> {
+        use axum::extract::{FromRequestParts, Query};
+        let req = axum::http::Request::builder().uri(uri).body(()).unwrap();
+        let (mut parts, ()) = req.into_parts();
+        let q: Query<SearchQuery> = Query::from_request_parts(&mut parts, &()).await.unwrap();
+        q.0.q
+    }
+
+    #[tokio::test]
+    async fn search_query_extracts_q_and_defaults_to_none() {
+        assert_eq!(
+            extract_q("/fr/search?q=vaches").await.as_deref(),
+            Some("vaches")
+        );
+        // `?q=` yields Some("") (serde_urlencoded keeps empty values); the
+        // handler's trim+is_empty treats it exactly like a missing q.
+        assert_eq!(extract_q("/fr/search?q=").await, Some(String::new()));
+        assert_eq!(extract_q("/fr/search").await, None, "missing q stays None");
+    }
+
+    /// Docker-free render snapshot (spec §12): fixed data, no DB. The
+    /// DB-backed /fr/search?q=vaches behaviour is covered by the #[ignore]d
+    /// route test in app.rs.
+    #[test]
+    fn search_page_renders_form_and_hits() {
+        let ui = Ui {
+            lang: Lang::Fr,
+            prefix: "/fr",
+            lang_code: "fr",
+            alt_prefix: "/en",
+            alt_lang_code: "en",
+            asset_base: String::new(), // same-origin: "" per AppState::from_config
+            public_origin: "https://phosmachina.example".into(),
+        };
+        let hits = vec![HitView {
+            kind: "blog".into(),
+            slug: "fr-post".into(),
+            title: "Les vaches courent".into(),
+            date: "1 août 2026".into(),
+            iso: "2026-08-01".into(),
+        }];
+        let html = SearchPage {
+            ui,
+            t: Texts::for_lang(&Lang::Fr),
+            q: "vaches".into(),
+            hits,
+        }
+        .render()
+        .unwrap();
+        insta::assert_snapshot!(html);
+    }
 }

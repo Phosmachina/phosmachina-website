@@ -2043,6 +2043,7 @@ dependencies = [
  "askama",
  "axum",
  "chrono",
+ "insta",
  "minify-html",
  "phos-content",
  "phos-core",
