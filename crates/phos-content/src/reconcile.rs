@@ -24,6 +24,12 @@ pub async fn reconcile(
     renderer: &dyn DiagramRenderer,
     asset_base: &str,
 ) -> anyhow::Result<ReconcileReport> {
+    if !content_dir.is_dir() {
+        anyhow::bail!(
+            "content dir {} does not exist — refusing to sweep the database (empty ≠ missing)",
+            content_dir.display()
+        );
+    }
     let scanned_units = scan(content_dir)?;
     let stored = store::load_unit_hashes(pool).await?;
     let degraded = store::units_with_missing_diagrams(pool).await?;
@@ -142,6 +148,22 @@ mod tests {
         };
         let (n,) = sqlx::query_as(sql).fetch_one(pool).await.unwrap();
         n
+    }
+
+    #[tokio::test]
+    async fn missing_content_dir_is_an_error_not_a_wipe() {
+        let pool =
+            sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/nope").unwrap();
+        let missing = std::path::Path::new("/definitely/not/a/content/dir");
+        let err = reconcile(
+            &pool,
+            missing,
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("does not exist"), "got: {err:#}");
     }
 
     #[tokio::test]

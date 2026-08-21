@@ -11,6 +11,7 @@ pub struct Config {
     pub bind: SocketAddr,
     pub dev: bool,
     pub static_origin: Option<String>,
+    pub public_origin: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -30,7 +31,8 @@ impl Config {
     /// Reads configuration through a lookup function so tests never touch
     /// process env. Required: `DATABASE_URL`. Optional with defaults:
     /// `CONTENT_DIR` (content), `MEDIA_DIR` (media), `KROKI_URL`
-    /// (http://localhost:8000), `PHOS_BIND` (127.0.0.1:3000), `PHOS_DEV` (0).
+    /// (http://localhost:8000), `PHOS_BIND` (127.0.0.1:3000), `PHOS_DEV` (0),
+    /// `PUBLIC_ORIGIN` (http://localhost:3000), `STATIC_ORIGIN` (unset).
     pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let database_url = lookup("DATABASE_URL").ok_or(ConfigError::Missing("DATABASE_URL"))?;
         let bind = match lookup("PHOS_BIND") {
@@ -53,6 +55,8 @@ impl Config {
             bind,
             dev: lookup("PHOS_DEV").map(|v| v == "1").unwrap_or(false),
             static_origin: lookup("STATIC_ORIGIN"),
+            public_origin: lookup("PUBLIC_ORIGIN")
+                .unwrap_or_else(|| "http://localhost:3000".into()),
         })
     }
 
@@ -90,6 +94,17 @@ mod tests {
         assert_eq!(cfg.kroki_url, "http://localhost:8000");
         assert_eq!(cfg.bind, "127.0.0.1:3000".parse::<SocketAddr>().unwrap());
         assert!(!cfg.dev);
+        assert_eq!(cfg.public_origin, "http://localhost:3000");
+    }
+
+    #[test]
+    fn public_origin_defaults_and_overrides() {
+        let cfg = Config::from_lookup(lookup_from(base_map())).unwrap();
+        assert_eq!(cfg.public_origin, "http://localhost:3000");
+        let mut map = base_map();
+        map.push(("PUBLIC_ORIGIN", "https://phosmachina.com".into()));
+        let cfg = Config::from_lookup(lookup_from(map)).unwrap();
+        assert_eq!(cfg.public_origin, "https://phosmachina.com");
     }
 
     #[test]

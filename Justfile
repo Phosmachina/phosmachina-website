@@ -23,7 +23,11 @@ db-reset:
         -c "CREATE DATABASE phosmachina_test;"
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --migrate-only
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo run -q -p phos-web -- --migrate-only
-    DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --ingest-only
+    @if [ -d "${CONTENT_DIR:-content}" ]; then \
+        DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina cargo run -q -p phos-web -- --ingest-only; \
+    else \
+        echo "db-reset: no ${CONTENT_DIR:-content}/ dir — skipped ingest (fresh clone)"; \
+    fi
 
 check:
     cargo check --workspace
