@@ -154,6 +154,13 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn root_redirect_sets_vary_accept_language() {
+        let res = get("/", false).await;
+        assert_eq!(res.status(), StatusCode::FOUND);
+        assert_eq!(res.headers().get("vary").unwrap(), "Accept-Language");
+    }
+
+    #[tokio::test]
     async fn fixture_serves_pretty_html_in_dev_mode() {
         let res = get("/__minify_fixture", false).await;
         assert_eq!(res.status(), StatusCode::OK);

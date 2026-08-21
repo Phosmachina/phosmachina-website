@@ -141,37 +141,22 @@ fn encode_uri_path(path: &str) -> String {
 }
 
 /// Serve a content-unit asset (spec decision 3: local volume + ServeDir).
-/// ServeDir would need a static root, so do the canonicalize-containment
-/// check ourselves and hand off to a per-request ServeDir one-shot (which
-/// brings mime detection, ranges, and conditional requests).
+/// Containment check + conditional-header forwarding live in serve_from_dir.
 pub async fn content_asset(
     State(state): State<AppState>,
     Path(rest): Path<String>,
+    headers: axum::http::HeaderMap,
 ) -> axum::response::Response {
     let root = state
         .content_dir
         .canonicalize()
         .unwrap_or_else(|_| state.content_dir.clone());
-    let full = root.join(&rest);
-    match tokio::fs::canonicalize(&full).await {
-        Ok(canonical) if canonical.starts_with(&root) => {
-            let svc = ServeDir::new(&root);
-            let req = axum::extract::Request::builder()
-                .uri(format!("/{}", encode_uri_path(&rest)))
-                .body(axum::body::Body::empty())
-                .unwrap();
-            match svc.oneshot(req).await {
-                Ok(res) => res.map(axum::body::Body::new),
-                Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
-            }
-        }
-        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
-    }
+    serve_from_dir(&root, &rest, &headers, "public, max-age=3600", false).await
 }
 
-/// Serve one file from `root` via a per-request ServeDir one-shot, with the
-/// canonicalize-containment check done by the caller. Forwards conditional
-/// request headers so ServeDir handles Range/If-None-Match/If-Modified-Since.
+/// Serve one file from `root` via a per-request ServeDir one-shot, doing the
+/// canonicalize-containment check itself. Forwards conditional request
+/// headers so ServeDir handles Range/If-None-Match/If-Modified-Since.
 async fn serve_from_dir(
     root: &std::path::Path,
     rest: &str,
@@ -422,6 +407,47 @@ mod tests {
         assert_eq!(res.status(), axum::http::StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
         assert_eq!(&bytes[..], b"png!");
+        // Conditional + range requests on /c (B3 backlog: the one-shot
+        // ServeDir used to drop them because the sub-request was rebuilt
+        // from the URI alone).
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/c/blog/hello/assets/pic.png")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            res.headers().get("cache-control").unwrap(),
+            "public, max-age=3600"
+        );
+        let last_modified = res.headers().get("last-modified").cloned();
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/c/blog/hello/assets/pic.png")
+                    .header("range", "bytes=0-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(res.into_body(), 16).await.unwrap();
+        assert_eq!(&bytes[..], b"pn");
+        let mut req = axum::http::Request::builder()
+            .uri("/c/blog/hello/assets/pic.png")
+            .body(Body::empty())
+            .unwrap();
+        if let Some(lm) = last_modified {
+            req.headers_mut().insert("if-modified-since", lm);
+        }
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::NOT_MODIFIED);
         for evil in [
             "/c/../../Cargo.toml",
             "/c/blog/../../../secret.txt",

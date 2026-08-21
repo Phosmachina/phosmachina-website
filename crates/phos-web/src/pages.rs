@@ -4,7 +4,7 @@ use crate::lang::{Lang as PathLang, negotiate_lang, nice_date};
 use crate::state::AppState;
 use askama::Template;
 use axum::extract::{Path, Query, State};
-use axum::http::{StatusCode, header};
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use phos_content::queries;
 use phos_core::Lang;
@@ -300,8 +300,10 @@ pub async fn docs_unit(
 
 /// Owner decision 2026-08-21: / redirects by Accept-Language, default fr.
 /// 302 (not 307/301): the negotiation result may change with the client.
-/// axum 0.8 exposes no public 302 Redirect constructor (`temporary` is 307,
-/// `to` is 303), so the status + Location header are emitted directly.
+/// `Vary: Accept-Language` keeps caches from serving one language's redirect
+/// to everyone. axum 0.8 exposes no public 302 Redirect constructor
+/// (`temporary` is 307, `to` is 303), so the status + headers are emitted
+/// directly.
 pub async fn root(headers: axum::http::HeaderMap) -> Response {
     let lang = negotiate_lang(
         headers
@@ -309,7 +311,17 @@ pub async fn root(headers: axum::http::HeaderMap) -> Response {
             .and_then(|v| v.to_str().ok()),
     );
     let target = format!("{}/", crate::lang::prefix(&lang));
-    (StatusCode::FOUND, [(header::LOCATION, target)]).into_response()
+    (
+        StatusCode::FOUND,
+        [
+            (
+                header::LOCATION,
+                HeaderValue::from_str(&target).expect("ascii path"),
+            ),
+            (header::VARY, HeaderValue::from_static("Accept-Language")),
+        ],
+    )
+        .into_response()
 }
 
 #[derive(serde::Deserialize, Default)]
