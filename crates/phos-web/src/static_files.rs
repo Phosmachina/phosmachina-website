@@ -17,7 +17,11 @@ use tower_http::services::ServeDir;
 struct FrontendDist;
 
 pub async fn serve_embedded(State(state): State<AppState>, Path(path): Path<String>) -> Response {
-    let Some(file) = FrontendDist::get(&path) else {
+    // The bundle lives at frontend/dist/static/** while the embed root is
+    // frontend/dist itself (the .gitkeep-guarded dir), so embed keys carry
+    // the extra "static/" segment the /static mount strips.
+    let key = format!("static/{path}");
+    let Some(file) = FrontendDist::get(&key) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
     };
     let mime = match path.rsplit_once('.').map(|(_, ext)| ext) {
@@ -402,5 +406,54 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn built_bundle_serves_with_dev_cache_headers() {
+        // Task 8: after `just build-assets` the bun/sass outputs exist and
+        // rust-embed picked them up (disk-backed in debug, embedded in
+        // release). Skip on fresh clones where the bundle was never built —
+        // the 404-on-missing case above covers that posture.
+        if FrontendDist::get("static/main.js").is_none()
+            || FrontendDist::get("static/main.css").is_none()
+        {
+            return;
+        }
+        let state = AppState::from_config(
+            fake_pool(),
+            &phos_core::config::Config::from_lookup(|k| match k {
+                "DATABASE_URL" => Some("postgres://x/x".into()),
+                "PHOS_DEV" => Some("1".into()),
+                _ => None,
+            })
+            .unwrap(),
+        );
+        let app = static_routes().with_state(state);
+        for (path, ctype) in [
+            ("main.js", "text/javascript; charset=utf-8"),
+            ("main.css", "text/css; charset=utf-8"),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(format!("/static/{path}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), axum::http::StatusCode::OK, "{path} serves");
+            assert_eq!(res.headers().get("content-type").unwrap(), ctype);
+            assert_eq!(
+                res.headers().get("cache-control").unwrap(),
+                "no-cache",
+                "spec §8: dev serves assets with no-cache"
+            );
+            let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            assert!(!bytes.is_empty(), "{path} has content");
+        }
     }
 }

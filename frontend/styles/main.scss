@@ -1,0 +1,7 @@
+// main.scss — 7-1 simplified (spec §8): abstracts / base / components / layouts
+@use "abstracts" as a;
+@use "base";
+@use "components";
+@use "layouts";
+
+body { font-family: a.$font-sans; margin: 0; }

@@ -14,5 +14,6 @@
   <form method="get" action="{{ ui.prefix }}/search"><input type="search" name="q" placeholder="{{ t.search_placeholder }}"></form>
   <main id="main">{% block content %}{% endblock %}</main>
   <footer><p>Phosmachina</p></footer>
+  <script type="module" src="{{ ui.asset_base }}/static/main.js" defer></script>
 </body>
 </html>

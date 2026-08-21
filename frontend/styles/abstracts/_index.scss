@@ -1,0 +1,5 @@
+// Abstracts (7-1 simplified): tokens only — no rules emitted. Members of
+// _index.scss are what `@use "abstracts"` exposes (the @forward role).
+$font-sans: system-ui, sans-serif;
+$color-bg: #111;
+$color-fg: #eee;

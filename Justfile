@@ -49,3 +49,13 @@ dev-rust:
 # Watch mode (requires: cargo install bacon --locked)
 dev-rust-watch:
     bacon run -p phos-web
+
+# Frontend: build JS+CSS into frontend/dist/static (bun + sass)
+# bun lives at an absolute path off the non-interactive PATH on this host;
+# the PATH prefix is needed because package.json scripts re-invoke `bun` by name.
+build-assets:
+    cd frontend && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun run build
+
+# Frontend: watch mode (JS + CSS)
+dev-assets:
+    cd frontend && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun run watch

@@ -32,5 +32,6 @@ expression: html
 
 </main>
   <footer><p>Phosmachina</p></footer>
+  <script type="module" src="/static/main.js" defer></script>
 </body>
 </html>

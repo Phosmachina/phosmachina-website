@@ -20,6 +20,11 @@ serde.workspace = true
 chrono.workspace = true
 askama.workspace = true
 notify.workspace = true
+# Dev-only livereload (spec §8), gated at runtime by PHOS_DEV. A regular
+# dependency, not a dev-dependency: dev-deps are invisible to bin targets
+# (main.rs), and the plan's "0.4" never existed on crates.io — 0.10 is the
+# http 1.x line that composes with axum 0.8.
+tower-livereload = "0.10"
 
 [dev-dependencies]
 insta = "1"

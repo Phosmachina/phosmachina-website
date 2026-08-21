@@ -6,3 +6,4 @@
 .superpowers/
 frontend/dist/*
 !frontend/dist/.gitkeep
+node_modules/

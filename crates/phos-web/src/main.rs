@@ -82,7 +82,55 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    let app = app::host_router(AppState::from_config(pool, &cfg));
+    let mut app = app::host_router(AppState::from_config(pool, &cfg));
+
+    // Dev-only livereload (spec §8): inject the reload client into HTML
+    // responses and reload browsers when frontend/dist changes. tower-
+    // livereload 0.10 ships no file watcher — it exposes a `Reloader` handle
+    // and leaves watching to the caller (the crate's own axum example wires
+    // `notify` the same way; notify is already a workspace dep).
+    let _livereload_guard: Option<notify::RecommendedWatcher> = if cfg.dev {
+        use notify::Watcher;
+
+        let livereload = tower_livereload::LiveReloadLayer::new();
+        let reloader = livereload.reloader();
+        app = app.layer(livereload);
+
+        // Compile-time anchor beats content_dir.parent() (fragile, brief §3).
+        let dist = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../frontend/dist");
+        std::fs::create_dir_all(&dist).ok();
+        let watcher = notify::recommended_watcher({
+            let reloader = reloader.clone();
+            move |ev: Result<notify::Event, notify::Error>| {
+                if ev.is_ok_and(|e| !e.kind.is_access()) {
+                    reloader.reload();
+                }
+            }
+        });
+        match watcher {
+            Ok(mut watcher) => match watcher.watch(&dist, notify::RecursiveMode::Recursive) {
+                Ok(()) => {
+                    // Boot marker (spec §8): written while the watcher is
+                    // already armed and BEFORE the listener binds, so the
+                    // first reload fires right after boot.
+                    std::fs::write(dist.join(".boot"), format!("{}\n", std::process::id()))?;
+                    tracing::info!("dev livereload watching {}", dist.display());
+                    Some(watcher)
+                }
+                Err(e) => {
+                    tracing::error!("livereload cannot watch {}: {e}", dist.display());
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::error!("livereload watcher init failed: {e}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!("phos-web listening on http://{}", cfg.bind);
     axum::serve(listener, app)
