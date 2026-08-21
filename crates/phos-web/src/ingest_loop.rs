@@ -55,6 +55,25 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
     let guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
 
+    // SIGHUP → same channel. Registered BEFORE the watcher init: both watcher
+    // failure paths early-return, and SIGHUP's default disposition terminates
+    // the process — the documented re-ingest trigger must not become a kill
+    // switch just because watching failed.
+    #[cfg(unix)]
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()) {
+                Ok(mut sig) => {
+                    while sig.recv().await.is_some() {
+                        let _ = tx.try_send(());
+                    }
+                }
+                Err(e) => tracing::warn!("SIGHUP listener registration failed: {e}"),
+            }
+        });
+    }
+
     // notify watcher → coalesced pings. Failure logs and disables watching
     // (the server keeps serving; boot reconcile already ran or failed loudly).
     let mut watcher = match notify::recommended_watcher({
@@ -77,21 +96,6 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
             cfg.content_dir.display()
         );
         return;
-    }
-
-    // SIGHUP → same channel
-    #[cfg(unix)]
-    {
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            if let Ok(mut sig) =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
-            {
-                while sig.recv().await.is_some() {
-                    let _ = tx.try_send(());
-                }
-            }
-        });
     }
 
     let database_url = cfg.database_url.clone();

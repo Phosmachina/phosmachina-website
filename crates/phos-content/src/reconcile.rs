@@ -163,7 +163,13 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.to_string().contains("does not exist"), "got: {err:#}");
+        // Bail-unique fragment: with Postgres up, a REMOVED guard would yield
+        // `database "nope" does not exist`, which also contains "does not
+        // exist" — the assertion must discriminate in the everyday dev state.
+        assert!(
+            err.to_string().contains("refusing to sweep"),
+            "got: {err:#}"
+        );
     }
 
     #[tokio::test]
