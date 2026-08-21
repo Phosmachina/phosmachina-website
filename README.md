@@ -38,3 +38,25 @@ behaviour worth spelling out:
   `/assets/diagrams/*`, `/static/*` bundles), and asset URLs in rendered HTML
   are emitted with this prefix. Unset, everything is served same-origin from
   one router.
+
+## Content layout
+
+`CONTENT_DIR` holds one directory per slug under a kind dir (`blog`, `docs`,
+`art`). A slug dir is either monolingual — `index.md`, one unit, `lang` from
+its front-matter — or bilingual, with one file per language (`index.fr.md`,
+`index.en.md`): each file is its own unit, the `lang` comes from the
+filename, and a front-matter `lang` may repeat it but must not contradict it
+(a contradiction or mixing the two layouts in one dir is a scan error).
+Shared assets live beside the index files and belong to every language of
+the slug.
+
+```text
+content/
+  blog/
+    mon-billet/          # bilingual: two units, same slug
+      index.fr.md
+      index.en.md
+      assets/cover.png   # shared by both languages
+    old-post/            # monolingual: one unit, lang from front-matter
+      index.md
+```

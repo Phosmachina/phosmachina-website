@@ -1,10 +1,14 @@
 use phos_core::Lang;
 
 /// TOML front-matter for one unit (spec §6, decision D18).
+///
+/// `lang` is optional: the bilingual layout (owner decision 2026-08-21)
+/// declares it in the `index.{fr,en}.md` filename instead. A plain
+/// `index.md` must still set it — enforced where the unit is stored.
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 pub struct FrontMatter {
     pub title: String,
-    pub lang: Lang,
+    pub lang: Option<Lang>,
     #[serde(deserialize_with = "deserialize_naive_date")]
     pub date: chrono::NaiveDate,
     #[serde(default)]
@@ -42,10 +46,11 @@ where
     chrono::NaiveDate::parse_from_str(&raw, "%Y-%m-%d").map_err(serde::de::Error::custom)
 }
 
-/// Splits `+++`-delimited TOML front-matter (decision D18) from the Markdown
-/// body. The opening delimiter must be the file's first line; the body keeps
-/// everything after the closing delimiter line.
-pub fn split_front_matter(raw: &str) -> Result<(FrontMatter, String), FrontMatterError> {
+/// Splits `+++`-delimited TOML front-matter (decision D18) into the raw TOML
+/// block and the Markdown body, without parsing the TOML — for callers that
+/// inspect only selected keys (the scanner's bilingual lang check). Same
+/// delimiter rules as [`split_front_matter`].
+pub(crate) fn split_raw(raw: &str) -> Result<(String, String), FrontMatterError> {
     let mut lines = raw.lines();
     match lines.next() {
         Some(first) if first.trim_end() == "+++" => {}
@@ -68,12 +73,20 @@ pub fn split_front_matter(raw: &str) -> Result<(FrontMatter, String), FrontMatte
     if !closed {
         return Err(FrontMatterError::MissingClosing);
     }
-    let fm: FrontMatter = toml::from_str(&matter_lines.join("\n"))
-        .map_err(|e| FrontMatterError::Parse(e.to_string()))?;
     let mut body = body_lines.join("\n");
     if !body.is_empty() {
         body.push('\n');
     }
+    Ok((matter_lines.join("\n"), body))
+}
+
+/// Splits `+++`-delimited TOML front-matter (decision D18) from the Markdown
+/// body. The opening delimiter must be the file's first line; the body keeps
+/// everything after the closing delimiter line.
+pub fn split_front_matter(raw: &str) -> Result<(FrontMatter, String), FrontMatterError> {
+    let (matter, body) = split_raw(raw)?;
+    let fm: FrontMatter =
+        toml::from_str(&matter).map_err(|e| FrontMatterError::Parse(e.to_string()))?;
     Ok((fm, body))
 }
 
@@ -87,7 +100,7 @@ mod tests {
     fn parses_valid_front_matter_and_returns_body() {
         let (fm, body) = split_front_matter(VALID).unwrap();
         assert_eq!(fm.title, "Hello");
-        assert_eq!(fm.lang, Lang::Fr);
+        assert_eq!(fm.lang, Some(Lang::Fr));
         assert_eq!(fm.date.to_string(), "2026-08-17");
         assert_eq!(fm.tags, vec!["rust", "web"]);
         assert!(!fm.draft);
@@ -102,7 +115,16 @@ mod tests {
                 .unwrap();
         assert!(fm.tags.is_empty());
         assert!(!fm.draft);
-        assert_eq!(fm.lang, Lang::En);
+        assert_eq!(fm.lang, Some(Lang::En));
+    }
+
+    #[test]
+    fn lang_may_be_absent() {
+        // Bilingual layout (owner decision 2026-08-21): index.{fr,en}.md files
+        // carry the lang in their filename, so the key is optional here.
+        let (fm, _) =
+            split_front_matter("+++\ntitle = \"T\"\ndate = 2026-01-02\n+++\nbody").unwrap();
+        assert_eq!(fm.lang, None);
     }
 
     #[test]

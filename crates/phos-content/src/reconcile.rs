@@ -69,8 +69,15 @@ async fn process_unit(
     asset_base: &str,
     known_diagrams: &std::collections::HashSet<String>,
 ) -> anyhow::Result<usize> {
-    let raw = std::fs::read_to_string(su.dir.join("index.md"))?;
+    let raw = std::fs::read_to_string(su.dir.join(su.index_file()))?;
     let (fm, body) = split_front_matter(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
+    // Bilingual layout: the filename lang backs up an absent front-matter
+    // lang (they were checked to agree at scan time). A plain index.md has
+    // no fallback and must declare its lang (D18).
+    let lang = fm
+        .lang
+        .or(su.lang)
+        .ok_or_else(|| anyhow::anyhow!("`lang` missing from front-matter of {}", su.source_path))?;
     let ctx = RenderCtx {
         asset_base,
         kind: su.kind.as_str(),
@@ -86,7 +93,7 @@ async fn process_unit(
         source_path: &su.source_path,
         kind: su.kind.as_str(),
         slug: &su.slug,
-        lang: fm.lang.as_str(),
+        lang: lang.as_str(),
         title: &fm.title,
         published_at: fm.date,
         tags: &fm.tags,
@@ -138,6 +145,23 @@ mod tests {
             dir.join("index.md"),
             format!("+++\ntitle = \"Post {slug}\"\nlang = \"{lang}\"\ndate = 2026-08-17\n+++\n\n# {slug}\n{diagram}\n"),
         ).unwrap();
+    }
+
+    /// Bilingual slug dir (owner decision 2026-08-21): the fr file omits
+    /// `lang` (filename governs), the en file repeats it agreeingly.
+    fn write_bilingual_unit(root: &TempDir, slug: &str) {
+        let dir = root.path().join("blog").join(slug);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("index.fr.md"),
+            format!("+++\ntitle = \"Billet {slug}\"\ndate = 2026-08-17\n+++\n\n# {slug} fr\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.join("index.en.md"),
+            format!("+++\ntitle = \"Post {slug}\"\nlang = \"en\"\ndate = 2026-08-17\n+++\n\n# {slug} en\n"),
+        )
+        .unwrap();
     }
 
     async fn count(pool: &sqlx::PgPool, what: &str) -> i64 {
@@ -200,6 +224,45 @@ mod tests {
         );
         assert_eq!(count(&pool, "units").await, 2);
         assert_eq!(count(&pool, "diagrams").await, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn bilingual_slug_dir_ingests_both_langs() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        write_bilingual_unit(&root, "hello");
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &crate::kroki::test_helpers::StubRenderer,
+            "",
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.upserted, 2);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        // the exact predicate the unit-page alt-link/hreflang renders on
+        assert!(
+            crate::queries::published_exists(&pool, "blog", "hello", "en")
+                .await
+                .unwrap()
+        );
+        assert!(
+            crate::queries::published_exists(&pool, "blog", "hello", "fr")
+                .await
+                .unwrap()
+        );
+        let langs: Vec<String> = sqlx::query_as(
+            "SELECT lang FROM units WHERE kind = 'blog' AND slug = 'hello' ORDER BY lang",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(lang,)| lang)
+        .collect();
+        assert_eq!(langs, ["en", "fr"], "two units, langs from filenames");
     }
 
     #[tokio::test]
