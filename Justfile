@@ -14,6 +14,10 @@ down:
 ingest:
     cargo run -q -p phos-web -- --ingest-only
 
+# Bulk-generate image variants for the whole content tree (spec §10)
+media-build *ARGS:
+    cd tools && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun run media-gen.ts --content ../"${CONTENT_DIR:-content}" --media-root ../"${MEDIA_DIR:-media}" {{ARGS}}
+
 # Drop & recreate both DBs, then apply migrations + reingest main DB (spec §10)
 db-reset:
     docker compose exec -T postgres psql -U phos -d postgres \
