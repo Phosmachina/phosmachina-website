@@ -9,7 +9,10 @@ function escapeText(s: string): string {
 export function applyFields(html: string, data: Record<string, string>): string {
   return html.replace(/data-field="([^"]*)"[^>]*></g, (whole, field: string) => {
     const value = Object.prototype.hasOwnProperty.call(data, field) ? escapeText(data[field]) : "";
-    return value ? `${whole}${value}</` : `${whole}</`;
+    // `whole` ends with the closing tag's `<` (the regex consumed it): strip
+    // it, emit the escaped value between the tags, restore the `<`. An empty
+    // value reproduces `whole` verbatim — unknown fields stay untouched.
+    return `${whole.slice(0, -1)}${value}${whole.slice(-1)}`;
   });
 }
 
