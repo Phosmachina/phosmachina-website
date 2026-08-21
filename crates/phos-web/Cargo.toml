@@ -19,7 +19,9 @@ anyhow.workspace = true
 serde.workspace = true
 chrono.workspace = true
 askama.workspace = true
+notify.workspace = true
 
 [dev-dependencies]
 insta = "1"
 tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

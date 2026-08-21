@@ -1,0 +1,194 @@
+use phos_content::reconcile::ReconcileReport;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const QUIET: Duration = Duration::from_millis(500);
+
+/// One reconcile pass, offloaded to the blocking pool and serialized by the
+/// caller's mutex (B2 final-review notes: reconcile mixes std::fs + ureq).
+/// Owns a dedicated pool: sqlx connections bind to their creating runtime,
+/// so the server's pool must not cross into this nested one.
+pub async fn run_pass(
+    database_url: String,
+    content_dir: PathBuf,
+    kroki_url: String,
+    asset_base: String,
+) -> anyhow::Result<ReconcileReport> {
+    tokio::task::spawn_blocking(move || {
+        let renderer = phos_content::kroki::KrokiRenderer::new(kroki_url);
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(async {
+                let pool = sqlx::PgPool::connect(&database_url).await?;
+                phos_content::reconcile::reconcile(&pool, &content_dir, &renderer, &asset_base)
+                    .await
+            })
+    })
+    .await?
+}
+
+/// Returns once no new event arrived for `quiet` (debounce by quiet period).
+pub async fn debounce_wait(quiet: Duration, rx: &mut tokio::sync::mpsc::Receiver<()>) {
+    loop {
+        let sleep = tokio::time::sleep(quiet);
+        tokio::pin!(sleep);
+        tokio::select! {
+            _ = &mut sleep => return,
+            another = rx.recv() => {
+                if another.is_none() {
+                    // Channel closed: the close rides along with (or right
+                    // after) the final event, so the quiet period must still
+                    // be honored — otherwise a burst's last event is never
+                    // debounced (the brief's own timing test demands 700ms).
+                    tokio::time::sleep(quiet).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Boot pass + watcher + SIGHUP. The mutex serializes every trigger.
+pub fn spawn_ingest(cfg: phos_core::config::Config) {
+    use notify::Watcher;
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
+    let guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+
+    // notify watcher → coalesced pings. Failure logs and disables watching
+    // (the server keeps serving; boot reconcile already ran or failed loudly).
+    let mut watcher = match notify::recommended_watcher({
+        let tx = tx.clone();
+        move |ev: Result<notify::Event, notify::Error>| {
+            if ev.is_ok() {
+                let _ = tx.try_send(());
+            }
+        }
+    }) {
+        Ok(w) => w,
+        Err(e) => {
+            tracing::error!("watcher init failed: {e} — live reload disabled");
+            return;
+        }
+    };
+    if let Err(e) = watcher.watch(&cfg.content_dir, notify::RecursiveMode::Recursive) {
+        tracing::error!(
+            "watcher cannot watch {}: {e} — live reload disabled",
+            cfg.content_dir.display()
+        );
+        return;
+    }
+
+    // SIGHUP → same channel
+    #[cfg(unix)]
+    {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                while sig.recv().await.is_some() {
+                    let _ = tx.try_send(());
+                }
+            }
+        });
+    }
+
+    let database_url = cfg.database_url.clone();
+    let dir = cfg.content_dir.clone();
+    let kroki = cfg.kroki_url.clone();
+    let asset_base = cfg.asset_base().to_string();
+    tokio::spawn(async move {
+        let _watcher = watcher; // the task owns the watcher: stays alive, no mem::forget
+        while rx.recv().await.is_some() {
+            debounce_wait(QUIET, &mut rx).await;
+            let _guard = guard.clone().lock_owned().await;
+            match run_pass(
+                database_url.clone(),
+                dir.clone(),
+                kroki.clone(),
+                asset_base.clone(),
+            )
+            .await
+            {
+                Ok(r) => tracing::info!(
+                    "reconcile: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} failed",
+                    r.scanned,
+                    r.upserted,
+                    r.unchanged,
+                    r.swept,
+                    r.diagrams_rendered,
+                    r.failed.len()
+                ),
+                Err(e) => tracing::error!("reconcile pass failed: {e:#}"),
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[tokio::test(start_paused = true)]
+    async fn debounce_returns_after_quiet_period() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(16);
+        tx.send(()).await.unwrap();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = tx.try_send(()); // burst: second event inside the quiet window
+        });
+        let started = tokio::time::Instant::now();
+        debounce_wait(Duration::from_millis(500), &mut rx).await;
+        assert!(
+            started.elapsed() >= Duration::from_millis(700),
+            "timer restarts on each event: 200 + 500 = 700ms minimum"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn run_pass_ingests_and_repeats_unchanged() {
+        let url = std::env::var("DATABASE_URL").unwrap();
+        let pool = sqlx::PgPool::connect(&url).await.unwrap();
+        for t in [
+            "DELETE FROM unit_diagrams",
+            "DELETE FROM units",
+            "DELETE FROM diagrams",
+        ] {
+            sqlx::query(t).execute(&pool).await.unwrap();
+        }
+        drop(pool);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("blog/live");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("index.md"),
+            "+++\ntitle = \"Live\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n# Live\n",
+        )
+        .unwrap();
+        let r1 = run_pass(
+            url.clone(),
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:1".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((r1.scanned, r1.upserted), (1, 1));
+        let r2 = run_pass(
+            url,
+            tmp.path().to_path_buf(),
+            "http://127.0.0.1:1".into(),
+            String::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (r2.scanned, r2.unchanged, r2.upserted),
+            (1, 1, 0),
+            "hash cache holds"
+        );
+    }
+}

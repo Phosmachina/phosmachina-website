@@ -1,4 +1,5 @@
 mod app;
+mod ingest_loop;
 mod lang;
 mod pages;
 mod state;
@@ -47,6 +48,38 @@ async fn main() -> anyhow::Result<()> {
             println!("  failed: {path}: {err}");
         }
         return Ok(());
+    }
+
+    // Spec §11 startup: migrate → scan → serve. Boot failure logs loudly but
+    // does not take the site down; the watcher starts only if the dir exists.
+    {
+        let report = ingest_loop::run_pass(
+            cfg.database_url.clone(),
+            cfg.content_dir.clone(),
+            cfg.kroki_url.clone(),
+            cfg.asset_base().to_string(),
+        )
+        .await;
+        match report {
+            Ok(r) => tracing::info!(
+                "boot reconcile: {} scanned, {} upserted, {} unchanged, {} failed",
+                r.scanned,
+                r.upserted,
+                r.unchanged,
+                r.failed.len()
+            ),
+            Err(e) => {
+                tracing::error!("boot reconcile failed (serving anyway, watcher disabled): {e:#}")
+            }
+        }
+    }
+    if cfg.content_dir.is_dir() {
+        ingest_loop::spawn_ingest(cfg.clone());
+    } else {
+        tracing::error!(
+            "content dir {} missing — watcher disabled",
+            cfg.content_dir.display()
+        );
     }
 
     let app = app::host_router(AppState::from_config(pool, &cfg));
