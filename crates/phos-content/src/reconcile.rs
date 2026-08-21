@@ -56,7 +56,8 @@ pub async fn reconcile(
         }
     }
 
-    report.swept = store::sweep(pool, &live).await? as usize;
+    let swept = store::sweep(pool, &live).await?;
+    report.swept = swept.units as usize;
     store::gc_diagrams(pool).await?;
     Ok(report)
 }
@@ -102,6 +103,7 @@ async fn process_unit(
         rendered_html: &rendered.html,
         body_source: &body,
         diagram_hashes: &rendered.attempted_hashes,
+        images: &[],
     };
     store::upsert_unit(pool, &rec, &rendered.svg_pairs()).await?;
     Ok(rendered.diagrams.len())

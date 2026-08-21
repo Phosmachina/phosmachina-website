@@ -18,6 +18,23 @@ pub struct UnitToStore<'a> {
     pub rendered_html: &'a str,
     pub body_source: &'a str,
     pub diagram_hashes: &'a [String],
+    pub images: &'a [ImageToStore],
+}
+
+/// One variant-processed image of a unit (decision 20). `relpath` is
+/// relative to the unit dir; `source_hash` is the tool-computed SHA-256.
+pub struct ImageToStore {
+    pub relpath: String,
+    pub source_hash: String,
+    pub variants: Vec<VariantToStore>,
+}
+
+/// One generated variant file. `relpath` is relative to MEDIA_DIR:
+/// `{kind}/{slug}/{hash}-{width}.{format}`.
+pub struct VariantToStore {
+    pub width: i32,
+    pub format: String,
+    pub relpath: String,
 }
 
 pub async fn load_unit_hashes(pool: &PgPool) -> Result<HashMap<String, String>, sqlx::Error> {
@@ -103,6 +120,34 @@ pub async fn upsert_unit(
         .execute(&mut *tx)
         .await?;
     }
+    sqlx::query(
+        "DELETE FROM media_images WHERE unit_id = (SELECT id FROM units WHERE source_path = $1)",
+    )
+    .bind(u.source_path)
+    .execute(&mut *tx)
+    .await?;
+    for image in u.images {
+        let image_id: (i64,) = sqlx::query_as(
+            "INSERT INTO media_images (unit_id, source_relpath, source_hash) \
+             SELECT id, $2, $3 FROM units WHERE source_path = $1 RETURNING id",
+        )
+        .bind(u.source_path)
+        .bind(&image.relpath)
+        .bind(&image.source_hash)
+        .fetch_one(&mut *tx)
+        .await?;
+        for v in &image.variants {
+            sqlx::query(
+                "INSERT INTO media_variants (image_id, width, format, relpath) VALUES ($1, $2, $3, $4)",
+            )
+            .bind(image_id.0)
+            .bind(v.width)
+            .bind(&v.format)
+            .bind(&v.relpath)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
     for (hash, svg) in svgs {
         sqlx::query(
             "INSERT INTO diagrams (hash, svg) VALUES ($1, $2) ON CONFLICT (hash) DO NOTHING",
@@ -115,13 +160,54 @@ pub async fn upsert_unit(
     tx.commit().await
 }
 
+/// Result of the sweep: dead unit count plus the media-root-relative paths
+/// of variant files whose rows died (caller unlinks the files).
+pub struct SweepOutcome {
+    pub units: u64,
+    pub media_files: Vec<String>,
+}
+
 /// Remove units whose source_path is not in the live set (spec §5.1 sweep).
-pub async fn sweep(pool: &PgPool, live: &[String]) -> Result<u64, sqlx::Error> {
-    let res = sqlx::query("DELETE FROM units WHERE NOT (source_path = ANY($1))")
+/// Cascades media rows; their variant file paths are returned for deletion.
+pub async fn sweep(pool: &PgPool, live: &[String]) -> Result<SweepOutcome, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Collect + delete variant rows BEFORE the units delete: the cascade
+    // would otherwise kill them first and return an empty set.
+    let media_files: Vec<String> = sqlx::query_as(
+        "WITH dead AS (SELECT id FROM units WHERE NOT (source_path = ANY($1))), \
+         gone AS (DELETE FROM media_images WHERE unit_id IN (SELECT id FROM dead) RETURNING id) \
+         DELETE FROM media_variants WHERE image_id IN (SELECT id FROM gone) RETURNING relpath",
+    )
+    .bind(live)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(r,)| r)
+    .collect();
+    let units = sqlx::query("DELETE FROM units WHERE NOT (source_path = ANY($1))")
         .bind(live)
-        .execute(pool)
-        .await?;
-    Ok(res.rows_affected())
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(SweepOutcome { units, media_files })
+}
+
+/// Stored image relpaths per unit source_path (degraded-media retry set).
+pub async fn load_media_relpaths(
+    pool: &PgPool,
+) -> Result<HashMap<String, HashSet<String>>, sqlx::Error> {
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT u.source_path, mi.source_relpath \
+         FROM units u JOIN media_images mi ON mi.unit_id = u.id",
+    )
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<String, HashSet<String>> = HashMap::new();
+    for (path, rel) in rows {
+        map.entry(path).or_default().insert(rel);
+    }
+    Ok(map)
 }
 
 /// Drop diagrams no live unit references (spec §5.1 GC).
@@ -142,6 +228,14 @@ mod tests {
         let url = std::env::var("DATABASE_URL").expect("run via `just test-integration`");
         let pool = PgPool::connect(&url).await.unwrap();
         sqlx::query("DELETE FROM unit_diagrams")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media_variants")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media_images")
             .execute(&pool)
             .await
             .unwrap();
@@ -170,6 +264,24 @@ mod tests {
             rendered_html: "<p>running cows</p>",
             body_source: "running cows",
             diagram_hashes: &[],
+            images: &[],
+        }
+    }
+
+    fn img(relpath: &str, hash: &str, widths: &[i32]) -> ImageToStore {
+        ImageToStore {
+            relpath: relpath.to_string(),
+            source_hash: hash.to_string(),
+            variants: widths
+                .iter()
+                .flat_map(|w| {
+                    ["webp", "avif"].iter().map(move |f| VariantToStore {
+                        width: *w,
+                        format: f.to_string(),
+                        relpath: format!("blog/hello/{hash}-{w}.{f}"),
+                    })
+                })
+                .collect(),
         }
     }
 
@@ -292,13 +404,80 @@ mod tests {
         upsert_unit(&pool, &b, &[]).await.unwrap();
         let n = sweep(&pool, &["blog/a/index.md".to_string()])
             .await
-            .unwrap();
+            .unwrap()
+            .units;
         assert_eq!(n, 1);
         let left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM units")
             .fetch_one(&pool)
             .await
             .unwrap();
         assert_eq!(left.0, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn upsert_stores_and_replaces_media_rows() {
+        let pool = pool().await;
+        let images = vec![img("assets/pic.jpg", "h1", &[480, 960])];
+        let mut r = rec("blog/hello/index.md", "fr", "h1");
+        r.images = &images;
+        upsert_unit(&pool, &r, &[]).await.unwrap();
+        let relpaths = load_media_relpaths(&pool).await.unwrap();
+        assert_eq!(
+            relpaths["blog/hello/index.md"],
+            ["assets/pic.jpg".to_string()].into()
+        );
+        let (variants,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_variants")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(variants, 4, "2 widths × 2 formats");
+        // re-upsert with a different image set replaces rows atomically
+        let images2 = vec![img("assets/other.png", "h2", &[480])];
+        let mut r2 = rec("blog/hello/index.md", "fr", "h2");
+        r2.images = &images2;
+        upsert_unit(&pool, &r2, &[]).await.unwrap();
+        let (variants,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM media_variants mv \
+             JOIN media_images mi ON mi.id = mv.image_id \
+             JOIN units u ON u.id = mi.unit_id WHERE u.source_path = 'blog/hello/index.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(variants, 2, "old rows replaced, not merged");
+        assert_eq!(
+            load_media_relpaths(&pool).await.unwrap()["blog/hello/index.md"],
+            ["assets/other.png".to_string()].into()
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn sweep_cascades_and_returns_media_files() {
+        let pool = pool().await;
+        let images = vec![img("assets/pic.jpg", "h1", &[480])];
+        let mut r = rec("blog/a/index.md", "fr", "h1");
+        r.images = &images;
+        upsert_unit(&pool, &r, &[]).await.unwrap();
+        let mut b = rec("blog/b/index.md", "fr", "h2");
+        b.slug = "bravo";
+        upsert_unit(&pool, &b, &[]).await.unwrap();
+        let out = sweep(&pool, &["blog/b/index.md".to_string()])
+            .await
+            .unwrap();
+        assert_eq!(out.units, 1);
+        assert_eq!(
+            out.media_files.len(),
+            2,
+            "both format files of the dying unit are reported"
+        );
+        assert!(out.media_files.iter().all(|f| f.starts_with("blog/hello/")));
+        let (left,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_images")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(left, 0, "media rows die with their unit");
     }
 
     #[tokio::test]

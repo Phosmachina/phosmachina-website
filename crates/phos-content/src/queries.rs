@@ -246,6 +246,7 @@ mod tests {
                 rendered_html: html,
                 body_source: title,
                 diagram_hashes: &[],
+                images: &[],
             },
             &[],
         )

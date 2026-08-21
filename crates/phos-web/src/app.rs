@@ -219,6 +219,7 @@ mod tests {
                 rendered_html: &format!("<p>body of {title}</p>"),
                 body_source: title,
                 diagram_hashes: &[],
+                images: &[],
             },
             &[],
         )
