@@ -4,7 +4,7 @@
 //! implementation, and the raster-extension policy shared with reconcile.
 
 use serde::{Deserialize, Serialize};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 /// Variant widths (decision 20). Carried in the manifest so the tool stays
@@ -95,28 +95,48 @@ impl MediaGen for BunMediaGen {
             .map_err(|e| format!("spawn {} {}: {e}", self.bun, self.tool))?;
         // Write stdin via a taken handle, then drop it for EOF — a large
         // manifest must not deadlock against the child's unread stdout.
-        {
-            let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
-            stdin
-                .write_all(json.as_bytes())
-                .map_err(|e| format!("stdin write: {e}"))?;
+        let mut stdin = child.stdin.take().ok_or("no stdin pipe")?;
+        let written = stdin.write_all(json.as_bytes());
+        drop(stdin); // EOF even on failure: the child must see a closed stdin
+        if let Err(e) = written {
+            let _ = child.kill();
+            let _ = child.wait(); // reap — Child::drop does not wait
+            return Err(format!("stdin write: {e}"));
         }
+        // Drain stdout concurrently with the poll loop (review fix): a
+        // report larger than the pipe buffer (~64KB, ≈60 images) would
+        // otherwise block the child's writes, so it never exits and the
+        // poll degrades into the timeout kill — every later pass rebuilding
+        // the same oversized manifest, a permanent stall.
+        let mut stdout = child.stdout.take().ok_or("no stdout pipe")?;
+        let reader = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stdout
+                .read_to_end(&mut buf)
+                .map(|_| buf)
+                .map_err(|e| format!("read stdout: {e}"))
+        });
         let deadline = std::time::Instant::now() + self.timeout;
-        loop {
+        let status = loop {
             match child.try_wait().map_err(|e| format!("wait: {e}"))? {
-                Some(status) if status.success() => break,
-                Some(status) => return Err(format!("media-gen exited {status}")),
+                Some(status) => break status,
                 None if std::time::Instant::now() >= deadline => {
                     let _ = child.kill();
+                    let _ = child.wait(); // reap the killed child — no zombie
                     return Err(format!("media-gen timed out after {:?}", self.timeout));
                 }
                 None => std::thread::sleep(std::time::Duration::from_millis(100)),
             }
+        };
+        // The child has exited, so the pipe is at EOF and the reader is
+        // finished or about to be — join before using its buffer.
+        let bytes = reader
+            .join()
+            .map_err(|_| "stdout reader panicked".to_string())??;
+        if !status.success() {
+            return Err(format!("media-gen exited {status}"));
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("read stdout: {e}"))?;
-        serde_json::from_slice(&out.stdout).map_err(|e| format!("report parse: {e}"))
+        serde_json::from_slice(&bytes).map_err(|e| format!("report parse: {e}"))
     }
 }
 
@@ -251,5 +271,47 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn oversized_report_does_not_deadlock_on_the_stdout_pipe() {
+        // Regression (review): a report bigger than the pipe buffer (~64KB,
+        // ≈60 images) must be drained concurrently with the poll loop —
+        // before the fix the child blocked writing, never exited, and the
+        // loop ran to the timeout kill (and every later pass rebuilt the
+        // same oversized manifest: a permanent stall). `/usr/bin/head
+        // <200KB file>` replays that with plain write()s, without bun —
+        // `cat` is avoided: its zero-copy file→pipe path does not block on
+        // pipe capacity (verified on this kernel), so it cannot reproduce.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let big = tmp.path().join("big-report.json");
+        std::fs::write(&big, vec![b'x'; 200 * 1024]).unwrap();
+        let g = BunMediaGen {
+            bun: "/usr/bin/head".into(),
+            tool: big.to_string_lossy().into_owned(),
+            timeout: std::time::Duration::from_secs(10),
+            ..Default::default()
+        };
+        let started = std::time::Instant::now();
+        let res = MediaGen::generate(
+            &g,
+            &Manifest {
+                media_root: "/m".into(),
+                widths: vec![],
+                jobs: vec![],
+            },
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "must not run to the timeout: took {:?}",
+            started.elapsed()
+        );
+        // head exits 0 with 200KB of non-JSON — a parse error, never a timeout.
+        let err = match res {
+            Err(e) => e,
+            Ok(_) => panic!("200KB of non-JSON must not parse as a report"),
+        };
+        assert!(!err.contains("timed out"), "got: {err}");
+        assert!(err.contains("report parse"), "got: {err}");
     }
 }

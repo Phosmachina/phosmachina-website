@@ -43,12 +43,13 @@ async fn main() -> anyhow::Result<()> {
         )
         .await?;
         println!(
-            "ingest: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} failed",
+            "ingest: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} media, {} failed",
             report.scanned,
             report.upserted,
             report.unchanged,
             report.swept,
             report.diagrams_rendered,
+            report.media_units,
             report.failed.len()
         );
         for (path, err) in &report.failed {
