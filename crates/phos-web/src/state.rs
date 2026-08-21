@@ -8,8 +8,10 @@ pub struct AppState {
     pub asset_base: String,
     /// Absolute origin used for canonical/feed URLs (PUBLIC_ORIGIN).
     pub public_origin: String,
-    /// Content directory — served by the static file router (Task 6).
-    #[allow(dead_code)] // consumed by Task 6/7 (media + content serving)
+    /// Static origin (STATIC_ORIGIN, spec §5.4): drives Host-based dispatch
+    /// to the static-only router.
+    pub static_origin: Option<String>,
+    /// Content directory — served by the static file router (`/c`).
     pub content_dir: std::path::PathBuf,
 }
 
@@ -20,7 +22,17 @@ impl AppState {
             minify: !cfg.dev,
             asset_base: cfg.asset_base().to_string(),
             public_origin: cfg.public_origin.clone(),
+            static_origin: cfg.static_origin.clone(),
             content_dir: cfg.content_dir.clone(),
+        }
+    }
+
+    /// Test/constructor convenience: point the state at a specific content
+    /// directory (struct update one-liner).
+    pub fn with_content_dir(self, dir: std::path::PathBuf) -> Self {
+        Self {
+            content_dir: dir,
+            ..self
         }
     }
 }

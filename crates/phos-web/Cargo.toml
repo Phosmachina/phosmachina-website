@@ -9,7 +9,8 @@ phos-content = { path = "../phos-content" }
 axum = "0.8"
 tokio.workspace = true
 tower = "0.5"
-tower-http = { version = "0.6", features = ["trace"] }
+tower-http = { version = "0.6", features = ["fs", "set-header", "trace"] }
+rust-embed.workspace = true
 sqlx = { workspace = true, features = ["macros", "migrate"] }
 minify-html = "0.18"
 tracing.workspace = true
@@ -21,3 +22,4 @@ askama.workspace = true
 
 [dev-dependencies]
 insta = "1"
+tempfile = "3"

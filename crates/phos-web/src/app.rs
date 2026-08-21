@@ -1,4 +1,4 @@
-use crate::{pages, state::AppState};
+use crate::{pages, state::AppState, static_files};
 use axum::extract::{Request, State};
 use axum::middleware::{self, Next};
 use axum::response::Response;
@@ -77,7 +77,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         .route("/fr/search", axum::routing::get(pages::search_page))
         .route("/en/search", axum::routing::get(pages::search_page))
         .route("/healthz", axum::routing::get(healthz))
-        .fallback(pages::fallback_404);
+        .fallback(pages::fallback_404)
+        // Static families ride on the app router too (spec §5.4): when
+        // STATIC_ORIGIN is unset everything is same-origin.
+        .merge(static_files::static_routes());
     // The B1 placeholder index is gone; the minify middleware contract keeps
     // its own fixture instead. NOT a design (spec §2).
     #[cfg(test)]
@@ -96,6 +99,15 @@ pub fn build_router(state: AppState) -> axum::Router {
         ))
         .layer(TraceLayer::new_for_http())
         .with_state(state)
+}
+
+/// Full assembly (spec §5.4): page router (with statics mounted same-origin)
+/// dispatched against a static-only router when STATIC_ORIGIN is configured.
+pub fn host_router(state: AppState) -> axum::Router {
+    let static_origin = state.static_origin.clone();
+    let statik = static_files::static_routes().with_state(state.clone());
+    let app = build_router(state);
+    static_files::host_dispatch(app, statik, static_origin)
 }
 
 #[cfg(test)]
