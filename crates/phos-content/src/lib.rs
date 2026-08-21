@@ -3,6 +3,7 @@
 pub mod front_matter;
 pub mod kroki;
 pub mod markdown;
+pub mod queries;
 pub mod reconcile;
 pub mod scan;
 pub mod store;
