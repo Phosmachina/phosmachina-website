@@ -53,6 +53,14 @@ test-tools:
 e2e:
     bash scripts/e2e.sh
 
+# Build the production image (spec §11)
+image:
+    docker build -t phosmachina:dev .
+
+# Run the image against a throwaway postgres and verify pages + media
+image-smoke: image
+    bash scripts/image-smoke.sh
+
 # DB-backed integration tests (requires `just dev-infra && just db-reset`)
 test-integration:
     DATABASE_URL=postgres://phos:password@localhost:5432/phosmachina_test cargo test --workspace -- --ignored --test-threads=1

@@ -1,0 +1,10 @@
+.git
+.superpowers
+target
+frontend/node_modules
+frontend/dist
+tools/node_modules
+content
+media
+.env
+scripts
