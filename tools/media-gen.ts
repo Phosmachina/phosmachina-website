@@ -4,7 +4,7 @@
 // Bulk mode: `bun media-gen.ts --content DIR --media-root DIR` discovers the
 // manifest by walking the content tree (used by `just media-build`).
 import { createHash } from "node:crypto";
-import { mkdir, readdir, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, stat } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 
@@ -53,6 +53,18 @@ async function exists(p: string): Promise<boolean> {
   }
 }
 
+/// Cache hit = final name exists AND is non-empty. A zero-byte file is
+/// treated as absent: the Rust spawner SIGKILLs this process on timeout, and
+/// a kill mid-encode can leave a truncated (or empty) file that would
+/// otherwise be served with immutable caching forever.
+async function isCached(p: string): Promise<boolean> {
+  try {
+    return (await stat(p)).size > 0;
+  } catch {
+    return false;
+  }
+}
+
 async function sha256(file: string): Promise<string> {
   return createHash("sha256").update(Buffer.from(await Bun.file(file).arrayBuffer())).digest("hex");
 }
@@ -72,11 +84,16 @@ async function transform(job: Job, mediaRoot: string, widths: number[]): Promise
         for (const format of FORMATS) {
           const name = `${hash}-${width}.${format}`;
           const out = path.join(outDir, name);
-          if (!(await exists(out))) {
+          if (!(await isCached(out))) {
+            // Atomic write: encode to a temp name, rename into the final
+            // one — a SIGKILL mid-encode must never leave a truncated file
+            // under the hash-cache key.
+            const tmp = `${out}.tmp-${process.pid}`;
             await sharp(src)
               .resize({ width, withoutEnlargement: true })
               .toFormat(format, { quality: QUALITY[format] })
-              .toFile(out);
+              .toFile(tmp);
+            await rename(tmp, out);
           }
           variants.push({ width, format, relpath: `${job.kind}/${job.slug}/${name}` });
         }

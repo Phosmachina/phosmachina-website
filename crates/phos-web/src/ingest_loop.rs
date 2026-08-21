@@ -15,6 +15,7 @@ pub async fn run_pass(
     kroki_url: String,
     media_bun: String,
     media_tool: String,
+    media_timeout_secs: u64,
     asset_base: String,
 ) -> anyhow::Result<ReconcileReport> {
     tokio::task::spawn_blocking(move || {
@@ -22,7 +23,7 @@ pub async fn run_pass(
         let media = phos_content::media::BunMediaGen {
             bun: media_bun,
             tool: media_tool,
-            ..Default::default()
+            timeout: Duration::from_secs(media_timeout_secs),
         };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -119,6 +120,7 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
     let kroki = cfg.kroki_url.clone();
     let media_bun = cfg.media_gen_bun.clone();
     let media_tool = cfg.media_gen_tool.clone();
+    let media_timeout = cfg.media_gen_timeout_secs;
     let asset_base = cfg.asset_base().to_string();
     tokio::spawn(async move {
         let _watcher = watcher; // the task owns the watcher: stays alive, no mem::forget
@@ -132,6 +134,7 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
                 kroki.clone(),
                 media_bun.clone(),
                 media_tool.clone(),
+                media_timeout,
                 asset_base.clone(),
             )
             .await
@@ -201,6 +204,7 @@ mod tests {
             "http://127.0.0.1:1".into(),
             "bun".into(),
             "tools/media-gen.ts".into(),
+            120,
             String::new(),
         )
         .await
@@ -213,6 +217,7 @@ mod tests {
             "http://127.0.0.1:1".into(),
             "bun".into(),
             "tools/media-gen.ts".into(),
+            120,
             String::new(),
         )
         .await

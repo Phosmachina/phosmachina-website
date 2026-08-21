@@ -125,7 +125,7 @@ ok "watcher live publish"
 rm -rf "$CONTENT/blog/post-fr"
 poll_until 20 "sweep did not 404 deleted unit" \
   gone "$BASE/fr/blog/post-fr"
-poll_until 20 "variant files survived sweep" dirempty "$MEDIA/blog/post-fr"
+poll_until 20 "variant files removed by sweep GC" dirempty "$MEDIA/blog/post-fr"
 ok "delete sweep + media file GC"
 
 # --- SIGTERM graceful drain ----------------------------------------------------

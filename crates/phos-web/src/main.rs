@@ -31,7 +31,7 @@ async fn main() -> anyhow::Result<()> {
         let media = phos_content::media::BunMediaGen {
             bun: cfg.media_gen_bun.clone(),
             tool: cfg.media_gen_tool.clone(),
-            ..Default::default()
+            timeout: std::time::Duration::from_secs(cfg.media_gen_timeout_secs),
         };
         let report = phos_content::reconcile::reconcile(
             &pool,
@@ -68,6 +68,7 @@ async fn main() -> anyhow::Result<()> {
             cfg.kroki_url.clone(),
             cfg.media_gen_bun.clone(),
             cfg.media_gen_tool.clone(),
+            cfg.media_gen_timeout_secs,
             cfg.asset_base().to_string(),
         )
         .await;

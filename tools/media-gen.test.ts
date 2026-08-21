@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdir, mkdtemp, stat } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import sharp from "sharp";
@@ -113,4 +113,60 @@ test("per-image failure sets error and never aborts the run", async () => {
   const ok = images.find((i) => i.relpath === "assets/pic.png")!;
   expect(ok.error).toBeNull();
   expect(ok.variants.length).toBe(2);
+});
+
+test("zero-byte existing variant is re-encoded, not treated as cached", async () => {
+  // Review fix: a SIGKILL mid-encode can leave a zero-length file under the
+  // final name; bare existence must not count as a cache hit, or truncated
+  // bytes get served with immutable caching forever.
+  const media = path.join(root, "media5");
+  const job = {
+    kind: "blog",
+    slug: "zero",
+    dir: path.join(root, "content/blog/zero"),
+    images: ["assets/pic.png"],
+  };
+  await fixture("content/blog/zero/assets/pic.png", 600, 400);
+  // Learn the hash-addressed relpaths from a throwaway run, then plant a
+  // zero-byte file at every final path in the real media root.
+  const probe = await run({ mediaRoot: path.join(root, "learn-zero"), widths: WIDTHS, jobs: [job] });
+  for (const v of probe.units[0].images[0].variants) {
+    const out = path.join(media, v.relpath);
+    await mkdir(path.dirname(out), { recursive: true });
+    await Bun.write(out, new Uint8Array(0));
+  }
+  const report = await run({ mediaRoot: media, widths: WIDTHS, jobs: [job] });
+  expect(report.units[0].images[0].error).toBeNull();
+  for (const v of report.units[0].images[0].variants) {
+    expect((await stat(path.join(media, v.relpath))).size).toBeGreaterThan(0);
+  }
+});
+
+test("successful run leaves no .tmp-* partial files behind", async () => {
+  // Atomic writes: encode to <out>.tmp-<pid>, rename into place — nothing
+  // matching .tmp- may survive a completed pass.
+  const media = path.join(root, "media6");
+  await fixture("content/blog/atomic/assets/pic.png", 800, 600);
+  await run({
+    mediaRoot: media,
+    widths: WIDTHS,
+    jobs: [
+      {
+        kind: "blog",
+        slug: "atomic",
+        dir: path.join(root, "content/blog/atomic"),
+        images: ["assets/pic.png"],
+      },
+    ],
+  });
+  const leftovers: string[] = [];
+  const walk = async (dir: string) => {
+    for (const e of await readdir(dir, { withFileTypes: true })) {
+      const p = path.join(dir, e.name);
+      if (e.isDirectory()) await walk(p);
+      else if (e.name.includes(".tmp-")) leftovers.push(p);
+    }
+  };
+  await walk(media);
+  expect(leftovers).toEqual([]);
 });

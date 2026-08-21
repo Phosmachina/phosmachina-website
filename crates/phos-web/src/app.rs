@@ -150,9 +150,10 @@ mod tests {
     }
 
     fn fake_pool() -> sqlx::PgPool {
-        // Router layout doesn't touch the DB for /healthz and the minify
-        // fixture; tests use a disconnected pool — connecting is not required
-        // until DB integration tests (see ignored tests below).
+        // Routes driven through get() (root redirect, minify fixture) never
+        // query the pool; /healthz does hit the DB, but its tests build
+        // dedicated pools themselves — connecting is not required until the
+        // DB integration tests below.
         sqlx::PgPool::connect_lazy("postgres://phos:password@localhost:5432/phosmachina_test")
             .unwrap()
     }

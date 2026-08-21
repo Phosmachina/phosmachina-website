@@ -65,12 +65,26 @@ content/
 
 Every raster image inside a content unit (`jpeg/png/webp/avif`, including
 blog/docs `assets/`) is processed at ingestion into 480/960/1600/2400
-webp+avif variants under `MEDIA_DIR` (default `media/`, disposable — delete
-it and reingest to rebuild). Pages render `<picture>` with the original
-`/c/` URL as fallback; gif/svg stay plain images. The pipeline is one
-`bun tools/media-gen.ts` spawn per reconcile pass; if it fails, images
-degrade to `/c/` and retry on the next pass. `just media-build` regenerates
-the whole tree in bulk.
+webp+avif variants under `MEDIA_DIR` (default `media/`). Pages render
+`<picture>` with the original `/c/` URL as fallback; gif/svg stay plain
+images. The pipeline is one `bun tools/media-gen.ts` spawn per reconcile
+pass; if it fails, images degrade to `/c/` and retry on the next pass.
+`just media-build` regenerates the whole tree in bulk. For a large first
+ingest, raise `MEDIA_GEN_TIMEOUT_SECS` or pre-warm the media tree (see
+deployment below).
+
+`MEDIA_DIR` is regenerable from `CONTENT_DIR` — but **not** by deleting it
+and reingesting: the degraded-retry check tests DB rows, not files, so a
+reingest of unchanged sources sees nothing missing and rebuilds nothing
+(pages keep emitting `/m` URLs that 404 — `<picture>` does not fall back on
+a fetch failure). Recovery is re-running media-gen: the same source bytes
+produce the same hashes and variant names, so the existing DB URLs resolve
+again. Dev: `just media-build`. Server:
+
+```bash
+docker compose exec app /usr/local/bin/bun /app/tools/media-gen.ts \
+  --content /app/content --media-root /app/media
+```
 
 ## Deployment (decision 20: build on the server)
 
@@ -84,7 +98,17 @@ On the server (docker + a git checkout of this repo):
    (the image runs as non-root uid 1000).
 3. `docker compose up -d --build` — first build takes minutes (cargo-chef
    caches dependency layers; later builds are warm), then the app migrates,
-   scans, and serves.
+   scans, and serves. With a large content tree, the first bulk media-gen
+   pass can exceed its timeout and leave images on `/c/` until the next
+   pass — raise `MEDIA_GEN_TIMEOUT_SECS`, or pre-warm the media tree with
+   the app container up, then reingest without a restart
+   (`docker compose kill -s HUP app`):
+
+   ```bash
+   docker compose exec app /usr/local/bin/bun /app/tools/media-gen.ts \
+     --content /app/content --media-root /app/media
+   ```
+
 4. Point the external reverse proxy at `127.0.0.1:3000` for **both**
    `phosmachina.com` and `static.phosmachina.com` (Host-based dispatch,
    decision 17).
