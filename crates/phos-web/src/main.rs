@@ -144,9 +144,32 @@ async fn main() -> anyhow::Result<()> {
 
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     tracing::info!("phos-web listening on http://{}", cfg.bind);
-    axum::serve(listener, app)
+    let server = axum::serve(listener, app);
+    server
         .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
+            #[cfg(unix)]
+            {
+                match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                    Ok(mut term) => {
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {}
+                            _ = term.recv() => {}
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!("SIGTERM listener failed: {e} — ctrl-c only");
+                        let _ = tokio::signal::ctrl_c().await;
+                    }
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+            // axum spawns this future at startup (it just awaits a signal),
+            // so the log belongs after the await — it fires exactly when the
+            // drain begins, not when the server boots.
+            tracing::info!("shutdown signal received, draining connections");
         })
         .await?;
     Ok(())

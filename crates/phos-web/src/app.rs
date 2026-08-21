@@ -1,5 +1,6 @@
 use crate::{pages, state::AppState, static_files};
 use axum::extract::{Request, State};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::Response;
 use tower_http::trace::TraceLayer;
@@ -9,8 +10,19 @@ pub async fn migrate(pool: &sqlx::PgPool) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn healthz() -> &'static str {
-    "ok"
+/// DB-aware liveness (spec §11): `SELECT 1` inside a 2s budget. 200 `ok`
+/// when the pool answers, 503 `db unavailable` otherwise (timeout or error).
+async fn healthz(State(state): State<AppState>) -> Response {
+    use axum::response::IntoResponse as _;
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        sqlx::query("SELECT 1").execute(&state.pool),
+    )
+    .await
+    {
+        Ok(Ok(_)) => (StatusCode::OK, "ok").into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "db unavailable").into_response(),
+    }
 }
 
 /// Spec decision 16: minify every text/html response when not in dev mode.
@@ -146,10 +158,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn healthz_returns_ok() {
-        let res = get("/healthz", false).await;
+    async fn healthz_503s_when_db_is_unreachable() {
+        // Port 1 on loopback refuses instantly — deterministic without any
+        // running Postgres (Docker-free gate).
+        let cfg = phos_core::config::Config::from_lookup(|k| match k {
+            "DATABASE_URL" => Some("postgres://phos:password@127.0.0.1:1/x".into()),
+            "PHOS_DEV" => Some("1".into()),
+            _ => None,
+        })
+        .unwrap();
+        let pool = sqlx::PgPool::connect_lazy(&cfg.database_url).unwrap();
+        let app = build_router(AppState::from_config(pool, &cfg));
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(res.into_body(), 64).await.unwrap();
+        assert_eq!(&body[..], b"db unavailable");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn healthz_200s_with_live_db() {
+        let pool = sqlx::PgPool::connect_lazy(&std::env::var("DATABASE_URL").unwrap()).unwrap();
+        let app = build_router(test_state(pool));
+        let res = app.oneshot(req_uri("/healthz")).await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        let body = axum::body::to_bytes(res.into_body(), 64).await.unwrap();
         assert_eq!(&body[..], b"ok");
     }
 
