@@ -47,6 +47,10 @@ pub struct Ui {
     pub alt_prefix: &'static str,
     pub alt_lang_code: &'static str,
     pub asset_base: String,
+    /// Entry filenames from the boot-time bundle scan (B3): hashed in
+    /// production, plain `main.js`/`main.css` in dev watch builds.
+    pub entry_js: String,
+    pub entry_css: String,
     #[allow(dead_code)] // consumed by Tasks 4-8 (feed, search, JSON-LD)
     pub public_origin: String,
 }
@@ -64,6 +68,8 @@ impl Ui {
             alt_prefix,
             alt_lang_code,
             asset_base: state.asset_base.clone(),
+            entry_js: state.entry.0.clone(),
+            entry_css: state.entry.1.clone(),
             public_origin: state.public_origin.clone(),
         }
     }
@@ -497,6 +503,8 @@ mod tests {
             alt_prefix: "/en",
             alt_lang_code: "en",
             asset_base: String::new(), // same-origin: "" per AppState::from_config
+            entry_js: "main.js".into(),
+            entry_css: "main.css".into(),
             public_origin: "https://phosmachina.example".into(),
         };
         let hits = vec![HitView {

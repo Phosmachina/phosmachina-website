@@ -16,6 +16,31 @@ use tower_http::services::ServeDir;
 #[folder = "../../frontend/dist"]
 struct FrontendDist;
 
+/// Entry filenames for templates (B3 backlog: stable-named entries served
+/// immutable break after a redeploy). The production bundle is built with
+/// hashed entry names (`main-<hash>.js`); scan the embedded keys at boot.
+/// Dev watch builds are unhashed, and a fresh clone has no bundle — both
+/// fall back to the plain names.
+pub fn resolve_entries() -> (String, String) {
+    let mut js = None;
+    let mut css = None;
+    for key in FrontendDist::iter().map(|k| k.to_string()) {
+        let Some(name) = key.strip_prefix("static/") else {
+            continue;
+        };
+        if js.is_none() && name.starts_with("main-") && name.ends_with(".js") {
+            js = Some(name.to_string());
+        }
+        if css.is_none() && name.starts_with("main-") && name.ends_with(".css") {
+            css = Some(name.to_string());
+        }
+    }
+    (
+        js.unwrap_or_else(|| "main.js".into()),
+        css.unwrap_or_else(|| "main.css".into()),
+    )
+}
+
 pub async fn serve_embedded(State(state): State<AppState>, Path(path): Path<String>) -> Response {
     // The bundle lives at frontend/dist/static/** while the embed root is
     // frontend/dist itself (the .gitkeep-guarded dir), so embed keys carry
@@ -562,14 +587,34 @@ mod tests {
         assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
     }
 
+    #[test]
+    fn resolve_entries_prefers_hashed_names_and_falls_back() {
+        let (js, css) = resolve_entries();
+        let has_hashed = FrontendDist::iter().any(|k| {
+            let k = k.to_string();
+            k.starts_with("static/main-") && (k.ends_with(".js") || k.ends_with(".css"))
+        });
+        if has_hashed {
+            assert!(
+                js != "main.js" || css != "main.css",
+                "hashed bundle present but no hashed entry resolved ({js}, {css})"
+            );
+        } else {
+            // fresh clone / dev watch build: plain names
+            assert_eq!((js.as_str(), css.as_str()), ("main.js", "main.css"));
+        }
+        assert!(js.starts_with("main") && css.starts_with("main"));
+    }
+
     #[tokio::test]
     async fn built_bundle_serves_with_dev_cache_headers() {
         // Task 8: after `just build-assets` the bun/sass outputs exist and
         // rust-embed picked them up (disk-backed in debug, embedded in
         // release). Skip on fresh clones where the bundle was never built —
         // the 404-on-missing case above covers that posture.
-        if FrontendDist::get("static/main.js").is_none()
-            || FrontendDist::get("static/main.css").is_none()
+        let (js, css) = resolve_entries();
+        if FrontendDist::get(&format!("static/{js}")).is_none()
+            || FrontendDist::get(&format!("static/{css}")).is_none()
         {
             return;
         }
@@ -584,8 +629,8 @@ mod tests {
         );
         let app = static_routes().with_state(state);
         for (path, ctype) in [
-            ("main.js", "text/javascript; charset=utf-8"),
-            ("main.css", "text/css; charset=utf-8"),
+            (&js, "text/javascript; charset=utf-8"),
+            (&css, "text/css; charset=utf-8"),
         ] {
             let res = app
                 .clone()

@@ -3,11 +3,12 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:js": "bun build src/main.ts --outdir ../frontend/dist/static --minify --splitting --target=browser",
+    "build:js": "bun build src/main.ts --outdir ../frontend/dist/static --minify --splitting --target=browser --entry-naming \"[dir]/[name]-[hash].[ext]\" --chunk-naming \"chunk-[hash].[ext]\"",
     "watch:js": "bun build src/main.ts --outdir ../frontend/dist/static --target=browser --watch",
     "build:css": "sass styles/main.scss ../frontend/dist/static/main.css --style=compressed --no-source-map",
     "watch:css": "sass --watch styles/main.scss:../frontend/dist/static/main.css",
-    "build": "bun run build:js && bun run build:css",
+    "fingerprint": "bun run scripts/fingerprint.ts",
+    "build": "bun run build:js && bun run build:css && bun run fingerprint",
     "watch": "bun run watch:js & bun run watch:css & wait",
     "test": "bun test src"
   },
