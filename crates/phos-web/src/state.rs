@@ -13,6 +13,8 @@ pub struct AppState {
     pub static_origin: Option<String>,
     /// Content directory — served by the static file router (`/c`).
     pub content_dir: std::path::PathBuf,
+    /// Media root — hash-addressed variant files served by `/m`.
+    pub media_dir: std::path::PathBuf,
 }
 
 impl AppState {
@@ -24,6 +26,7 @@ impl AppState {
             public_origin: cfg.public_origin.clone(),
             static_origin: cfg.static_origin.clone(),
             content_dir: cfg.content_dir.clone(),
+            media_dir: cfg.media_dir.clone(),
         }
     }
 
@@ -32,6 +35,14 @@ impl AppState {
     pub fn with_content_dir(self, dir: std::path::PathBuf) -> Self {
         Self {
             content_dir: dir,
+            ..self
+        }
+    }
+
+    /// Test/constructor convenience (mirrors with_content_dir).
+    pub fn with_media_dir(self, dir: std::path::PathBuf) -> Self {
+        Self {
+            media_dir: dir,
             ..self
         }
     }

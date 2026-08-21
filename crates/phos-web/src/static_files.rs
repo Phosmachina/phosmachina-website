@@ -144,6 +144,77 @@ pub async fn content_asset(
     }
 }
 
+/// Serve one file from `root` via a per-request ServeDir one-shot, with the
+/// canonicalize-containment check done by the caller. Forwards conditional
+/// request headers so ServeDir handles Range/If-None-Match/If-Modified-Since.
+async fn serve_from_dir(
+    root: &std::path::Path,
+    rest: &str,
+    req_headers: &axum::http::HeaderMap,
+    cache_control: &'static str,
+    nosniff: bool,
+) -> Response {
+    let full = root.join(rest);
+    match tokio::fs::canonicalize(&full).await {
+        Ok(canonical) if canonical.starts_with(root) => {
+            let mut builder =
+                axum::extract::Request::builder().uri(format!("/{}", encode_uri_path(rest)));
+            for name in [
+                "range",
+                "if-range",
+                "if-match",
+                "if-none-match",
+                "if-modified-since",
+                "if-unmodified-since",
+            ] {
+                if let Some(v) = req_headers.get(name) {
+                    builder = builder.header(name, v.clone());
+                }
+            }
+            let req = builder.body(axum::body::Body::empty()).unwrap();
+            let svc = ServeDir::new(root);
+            match svc.oneshot(req).await {
+                Ok(mut res) => {
+                    let headers = res.headers_mut();
+                    headers.insert(
+                        header::CACHE_CONTROL,
+                        HeaderValue::from_static(cache_control),
+                    );
+                    if nosniff {
+                        headers.insert(
+                            header::HeaderName::from_static("x-content-type-options"),
+                            HeaderValue::from_static("nosniff"),
+                        );
+                    }
+                    res.map(axum::body::Body::new)
+                }
+                Err(_) => (StatusCode::NOT_FOUND, "not found").into_response(),
+            }
+        }
+        _ => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+/// Hash-addressed media variants (decision 20): immutable + nosniff.
+pub async fn media_asset(
+    State(state): State<AppState>,
+    Path(rest): Path<String>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    let root = state
+        .media_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state.media_dir.clone());
+    serve_from_dir(
+        &root,
+        &rest,
+        &headers,
+        "public, max-age=31536000, immutable",
+        true,
+    )
+    .await
+}
+
 /// Spec decision 17: one server, two routers, dispatched by the Host header.
 /// `app` keeps the static routes mounted (same-origin fallback when
 /// STATIC_ORIGIN is unset); the static host gets statics only.
@@ -190,6 +261,7 @@ pub fn host_dispatch(
 
 pub fn static_routes() -> axum::Router<AppState> {
     axum::Router::new()
+        .route("/m/{*rest}", axum::routing::get(media_asset))
         .route("/c/{*rest}", axum::routing::get(content_asset))
         .route("/assets/diagrams/{hash}", axum::routing::get(diagram))
         .route("/static/{*path}", axum::routing::get(serve_embedded))
@@ -221,6 +293,88 @@ mod tests {
         )
         // override content_dir via struct update:
         .with_content_dir(content_dir.to_path_buf())
+    }
+
+    fn state_with_media(content_dir: &std::path::Path, media_dir: &std::path::Path) -> AppState {
+        state_with_content(content_dir).with_media_dir(media_dir.to_path_buf())
+    }
+
+    #[tokio::test]
+    async fn media_route_serves_variants_immutable_with_traversal_blocked() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("blog/hello/h1-480.webp");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"webp-bytes").unwrap();
+        let app = static_routes().with_state(state_with_media(tmp.path(), tmp.path()));
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/m/blog/hello/h1-480.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            res.headers().get("cache-control").unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+        assert_eq!(
+            res.headers().get("x-content-type-options").unwrap(),
+            "nosniff"
+        );
+        assert!(
+            res.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("image/")
+        );
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], b"webp-bytes");
+        for evil in ["/m/../../Cargo.toml", "/m/%2e%2e/secret"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .uri(evil)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_ne!(
+                res.status(),
+                axum::http::StatusCode::OK,
+                "{evil} must not leak"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn media_route_forwards_conditional_requests() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("blog/hello/h1-480.avif");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"0123456789").unwrap();
+        let app = static_routes().with_state(state_with_media(tmp.path(), tmp.path()));
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/m/blog/hello/h1-480.avif")
+                    .header("range", "bytes=0-1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::PARTIAL_CONTENT);
+        let bytes = axum::body::to_bytes(res.into_body(), 16).await.unwrap();
+        assert_eq!(&bytes[..], b"01");
     }
 
     #[tokio::test]
