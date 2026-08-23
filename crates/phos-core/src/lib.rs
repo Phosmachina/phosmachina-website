@@ -75,6 +75,8 @@ mod tests {
     #[test]
     fn as_str_roundtrip_names() {
         assert_eq!(crate::UnitKind::Blog.as_str(), "blog");
+        assert_eq!(crate::UnitKind::Docs.as_str(), "docs");
+        assert_eq!(crate::UnitKind::Art.as_str(), "art");
         assert_eq!(crate::Lang::Fr.as_str(), "fr");
         assert_eq!(crate::Lang::En.as_str(), "en");
     }

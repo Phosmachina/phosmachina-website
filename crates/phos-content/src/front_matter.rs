@@ -156,4 +156,18 @@ mod tests {
         let err = split_front_matter("+++\ntitle = \"T\"\nlang = \"en\"\ndate = 2026-01-02\n");
         assert!(matches!(err, Err(FrontMatterError::MissingClosing)));
     }
+
+    #[test]
+    fn date_adapter_rejects_bad_values() {
+        // TOML integer: not a date-shaped value at all
+        let err = split_front_matter("+++\ntitle = \"T\"\nlang = \"fr\"\ndate = 2026\n+++\nb")
+            .unwrap_err();
+        assert!(err.to_string().contains("invalid date value"), "got: {err}");
+        // well-shaped string, impossible date — exact chrono message varies by
+        // version, so assert the branch (error) not the wording
+        assert!(
+            split_front_matter("+++\ntitle = \"T\"\nlang = \"fr\"\ndate = \"2026-13-99\"\n+++\nb")
+                .is_err()
+        );
+    }
 }

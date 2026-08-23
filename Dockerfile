@@ -11,11 +11,12 @@ COPY frontend ./frontend
 COPY tools ./tools
 RUN cd frontend && bun run build
 
-# -bookworm variant of the pinned tag: latest-rust-1.97 defaults to trixie
-# (glibc 2.41) — the release binary then needs GLIBC_2.39 and won't run on
-# the bookworm-slim runtime below (glibc 2.36). Same rust version, glibc
-# matched to the runtime.
-FROM lukemathwalker/cargo-chef:latest-rust-1.97-bookworm AS chef
+# All stages align on trixie (glibc 2.41): cargo-chef's pinned tag defaults to
+# trixie, oven/bun:1 is trixie-based, and the runtime must not be older than
+# the build stages (a bookworm runtime, glibc 2.36, cannot load a trixie-built
+# binary). sharp's prebuilt binaries target old glibc floors — newer runtime
+# glibc runs them fine.
+FROM lukemathwalker/cargo-chef:latest-rust-1.97 AS chef
 WORKDIR /app
 
 FROM chef AS plan
@@ -34,7 +35,7 @@ COPY crates ./crates
 COPY --from=assets /app/frontend/dist ./frontend/dist
 RUN cargo build --release -p phos-web
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:trixie-slim AS runtime
 RUN useradd --system --uid 1000 phos
 COPY --from=build /app/target/release/phos-web /usr/local/bin/phos-web
 COPY --from=oven/bun:1 /usr/local/bin/bun /usr/local/bin/bun
