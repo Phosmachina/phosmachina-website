@@ -55,10 +55,11 @@ impl Rendered {
     }
 }
 
-/// Unit-relative path of a local (rewritable) image dest: None for
+/// Unit-relative path of a local (rewritable) image dest: None for empty,
 /// absolute, fragment, URL-qualified, and mailto dests.
 fn local_rel(dest: &str) -> Option<&str> {
-    if dest.contains("://")
+    if dest.is_empty()
+        || dest.contains("://")
         || dest.starts_with('/')
         || dest.starts_with('#')
         || dest.starts_with("mailto:")
@@ -68,11 +69,37 @@ fn local_rel(dest: &str) -> Option<&str> {
     Some(dest.strip_prefix("./").unwrap_or(dest))
 }
 
+/// Percent-encode the path portion of a URL for attribute emission: RFC 3986
+/// unreserved characters and `/` pass through, everything else becomes %XX
+/// UTF-8. Applied to the REL only — `asset_base` is config-controlled and
+/// must never be encoded (its `:` and host would break).
+pub(crate) fn encode_url(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' | b'/' => {
+                out.push(b as char)
+            }
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
 /// Local asset links (images only in B2) → `{asset_base}/c/{kind}/{slug}/{rel}`
 /// (decision D18). Absolute, fragment, and URL-qualified dests pass through.
+/// The rel is percent-encoded (`encode_url`); `asset_base` never is.
 fn rewrite_image_dest(dest: &str, ctx: &RenderCtx<'_>) -> String {
     match local_rel(dest) {
-        Some(rel) => format!("{}/c/{}/{}/{}", ctx.asset_base, ctx.kind, ctx.slug, rel),
+        Some(rel) => format!(
+            "{}/c/{}/{}/{}",
+            ctx.asset_base,
+            ctx.kind,
+            ctx.slug,
+            encode_url(rel)
+        ),
         None => dest.to_string(),
     }
 }
@@ -127,14 +154,17 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// One mermaid block: hash the source; if the hash is already stored, emit the
-/// <img> without calling the renderer (spec §5.1 "only on hash miss"); on
-/// renderer success keep the SVG to persist; on failure degrade to <pre> and
-/// record a warning (spec §5.3 — retried on the next scan).
+/// One mermaid block: hash the source; if the hash is already stored or was
+/// already rendered earlier in this document, emit the <img> without calling
+/// the renderer (spec §5.1 "only on hash miss" — extended to within-document
+/// duplicates, which share one persisted pair); on renderer success keep the
+/// SVG to persist; on failure degrade to <pre> and record a warning
+/// (spec §5.3 — retried on the next scan).
 fn render_diagram(source: &str, ctx: &RenderCtx<'_>, out: &mut Rendered) -> String {
     let hash = sha256_hex(source.as_bytes());
+    let seen_in_doc = out.attempted_hashes.iter().any(|h| h == &hash);
     out.attempted_hashes.push(hash.clone());
-    if ctx.known_hashes.contains(&hash) {
+    if seen_in_doc || ctx.known_hashes.contains(&hash) {
         let mut tag = String::new();
         let _ = write!(
             tag,
@@ -498,5 +528,144 @@ mod tests {
         assert_eq!(out.diagrams.len(), 0);
         assert_eq!(out.attempted_hashes.len(), 1, "failed hash kept for retry");
         assert_eq!(out.warnings.len(), 1);
+    }
+
+    #[test]
+    fn duplicate_mermaid_blocks_render_once_per_document() {
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let renderer = crate::kroki::test_helpers::FnRenderer(|src| {
+            calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(format!("<svg>{src}</svg>"))
+        });
+        let empty_images: HashMap<String, ImageVariants> = HashMap::new();
+        let ctx = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &renderer,
+            known_hashes: Default::default(),
+            images: &empty_images,
+        };
+        let body = "```mermaid\ngraph TD\n  A --> B\n```\n\ntext\n\n```mermaid\ngraph TD\n  A --> B\n```\n";
+        let out = render(body, &ctx);
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "second identical block must not re-render"
+        );
+        assert_eq!(out.diagrams.len(), 1, "one persisted pair");
+        assert_eq!(
+            out.html.matches("<img").count(),
+            2,
+            "both occurrences emit their img tag"
+        );
+    }
+
+    #[test]
+    fn empty_image_dest_passes_through() {
+        let empty_images: HashMap<String, ImageVariants> = HashMap::new();
+        let ctx = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: Default::default(),
+            images: &empty_images,
+        };
+        let out = render("![alt]()", &ctx);
+        assert!(
+            out.html.contains(r#"src="""#),
+            "empty dest is not rewritten: {}",
+            out.html
+        );
+        assert!(
+            !out.html.contains("/c/"),
+            "no trailing-slash /c/ URL: {}",
+            out.html
+        );
+    }
+
+    #[test]
+    fn encode_url_percent_encodes_only_the_unsafe() {
+        assert_eq!(
+            encode_url("assets/my pic & co.png"),
+            "assets/my%20pic%20%26%20co.png"
+        );
+        assert_eq!(
+            encode_url("blog/hello/h1-480.webp"),
+            "blog/hello/h1-480.webp"
+        );
+        assert_eq!(
+            encode_url("pic%20already.png"),
+            "pic%2520already.png",
+            "% itself is encoded — no double decoding"
+        );
+        assert_eq!(
+            encode_url("crème.png"),
+            "cr%C3%A8me.png",
+            "UTF-8 bytes, uppercase hex"
+        );
+    }
+
+    #[test]
+    fn plain_img_paths_are_percent_encoded() {
+        let empty_images: HashMap<String, ImageVariants> = HashMap::new();
+        let ctx = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: Default::default(),
+            images: &empty_images,
+        };
+        // Angle-bracket form: a bare CommonMark dest cannot contain spaces, so
+        // this is the only way an author writes a space-bearing path.
+        let out = render("![alt](<assets/my pic & co.png>)", &ctx);
+        assert!(
+            out.html
+                .contains(r#"src="/c/blog/hello/assets/my%20pic%20%26%20co.png""#),
+            "plain path encoded: {}",
+            out.html
+        );
+    }
+
+    #[test]
+    fn picture_fallback_and_variant_urls_stay_parseable() {
+        // variant URLs arrive pre-encoded at construction (reconcile encodes the
+        // tool relpath); the fallback arrives pre-encoded via rewrite_image_dest.
+        let variants = vec![VariantInfo {
+            width: 480,
+            format: "webp".into(),
+            url: "/m/blog/hello/h1-480.webp".into(),
+        }];
+        let mut images = HashMap::new();
+        images.insert(
+            "assets/pic 2.png".to_string(),
+            ImageVariants {
+                hash: "h1".into(),
+                variants,
+            },
+        );
+        let ctx = RenderCtx {
+            asset_base: "",
+            kind: "blog",
+            slug: "hello",
+            renderer: &StubRenderer,
+            known_hashes: Default::default(),
+            images: &images,
+        };
+        let out = render("![alt](<assets/pic 2.png>)", &ctx);
+        assert!(
+            out.html
+                .contains(r#"srcset="/m/blog/hello/h1-480.webp 480w""#),
+            "variant url: {}",
+            out.html
+        );
+        assert!(
+            out.html
+                .contains(r#"src="/c/blog/hello/assets/pic%202.png""#),
+            "fallback encoded (space became %20): {}",
+            out.html
+        );
     }
 }

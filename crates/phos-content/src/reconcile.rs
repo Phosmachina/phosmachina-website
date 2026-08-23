@@ -135,7 +135,11 @@ pub async fn reconcile(
                                         .map(|v| crate::markdown::VariantInfo {
                                             width: v.width.max(0) as u32,
                                             format: v.format.clone(),
-                                            url: format!("{}/m/{}", asset_base, v.relpath),
+                                            url: format!(
+                                                "{}/m/{}",
+                                                asset_base,
+                                                crate::markdown::encode_url(&v.relpath)
+                                            ),
                                         })
                                         .collect(),
                                 },
