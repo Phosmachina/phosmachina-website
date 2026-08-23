@@ -71,7 +71,9 @@ images. The pipeline is one `bun tools/media-gen.ts` spawn per reconcile
 pass; if it fails, images degrade to `/c/` and retry on the next pass.
 `just media-build` regenerates the whole tree in bulk. For a large first
 ingest, raise `MEDIA_GEN_TIMEOUT_SECS` or pre-warm the media tree (see
-deployment below).
+deployment below). A pass whose media generation fails re-arms itself
+after 60 seconds — degraded `/c/` images self-heal without a content
+change or restart.
 
 `MEDIA_DIR` is regenerable from `CONTENT_DIR` — but **not** by deleting it
 and reingesting: the degraded-retry check tests DB rows, not files, so a

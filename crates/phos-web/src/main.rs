@@ -18,6 +18,9 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     let (migrate_only, ingest_only) = parse_flags(std::env::args().skip(1));
+    if migrate_only && ingest_only {
+        tracing::warn!("--migrate-only and --ingest-only both given — running migrations only");
+    }
     let cfg = Config::from_env()?;
 
     let pool = sqlx::PgPool::connect(&cfg.database_url).await?;
@@ -55,11 +58,15 @@ async fn main() -> anyhow::Result<()> {
         for (path, err) in &report.failed {
             println!("  failed: {path}: {err}");
         }
+        if let Some(e) = &report.media_error {
+            println!("  media degraded: {e}");
+        }
         return Ok(());
     }
 
     // Spec §11 startup: migrate → scan → serve. Boot failure logs loudly but
     // does not take the site down; the watcher starts only if the dir exists.
+    let mut boot_media_failed = false;
     {
         let report = ingest_loop::run_pass(
             cfg.database_url.clone(),
@@ -73,20 +80,26 @@ async fn main() -> anyhow::Result<()> {
         )
         .await;
         match report {
-            Ok(r) => tracing::info!(
-                "boot reconcile: {} scanned, {} upserted, {} unchanged, {} failed",
-                r.scanned,
-                r.upserted,
-                r.unchanged,
-                r.failed.len()
-            ),
+            Ok(r) => {
+                tracing::info!(
+                    "boot reconcile: {} scanned, {} upserted, {} unchanged, {} failed",
+                    r.scanned,
+                    r.upserted,
+                    r.unchanged,
+                    r.failed.len()
+                );
+                if r.media_error.is_some() {
+                    boot_media_failed = true;
+                    tracing::warn!("boot media degraded — ingest loop will retry in 60s");
+                }
+            }
             Err(e) => {
                 tracing::error!("boot reconcile failed (serving anyway, watcher disabled): {e:#}")
             }
         }
     }
     if cfg.content_dir.is_dir() {
-        ingest_loop::spawn_ingest(cfg.clone());
+        ingest_loop::spawn_ingest(cfg.clone(), boot_media_failed);
     } else {
         tracing::error!(
             "content dir {} missing — watcher disabled",

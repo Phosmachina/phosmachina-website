@@ -21,7 +21,14 @@ async fn healthz(State(state): State<AppState>) -> Response {
     .await
     {
         Ok(Ok(_)) => (StatusCode::OK, "ok").into_response(),
-        _ => (StatusCode::SERVICE_UNAVAILABLE, "db unavailable").into_response(),
+        Ok(Err(e)) => {
+            tracing::warn!("healthz: db query failed: {e}");
+            (StatusCode::SERVICE_UNAVAILABLE, "db unavailable").into_response()
+        }
+        Err(_) => {
+            tracing::warn!("healthz: db query timed out after 2s");
+            (StatusCode::SERVICE_UNAVAILABLE, "db unavailable").into_response()
+        }
     }
 }
 

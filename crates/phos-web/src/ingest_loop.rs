@@ -3,6 +3,9 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 const QUIET: Duration = Duration::from_millis(500);
+/// Delayed self-retry for degraded media (decision 20, plan D): a failed
+/// media pass re-arms itself without needing a watcher event.
+const MEDIA_RETRY: Duration = Duration::from_secs(60);
 
 /// One reconcile pass, offloaded to the blocking pool and serialized by the
 /// caller's mutex (B2 final-review notes: reconcile mixes std::fs + ureq).
@@ -65,8 +68,16 @@ pub async fn debounce_wait(quiet: Duration, rx: &mut tokio::sync::mpsc::Receiver
     }
 }
 
+fn schedule_retry(tx: &tokio::sync::mpsc::Sender<()>, delay: Duration) {
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(delay).await;
+        let _ = tx.try_send(());
+    });
+}
+
 /// Boot pass + watcher + SIGHUP. The mutex serializes every trigger.
-pub fn spawn_ingest(cfg: phos_core::config::Config) {
+pub fn spawn_ingest(cfg: phos_core::config::Config, boot_media_failed: bool) {
     use notify::Watcher;
     let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(64);
     let guard = std::sync::Arc::new(tokio::sync::Mutex::new(()));
@@ -122,8 +133,13 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
     let media_tool = cfg.media_gen_tool.clone();
     let media_timeout = cfg.media_gen_timeout_secs;
     let asset_base = cfg.asset_base().to_string();
+    let retry_tx = tx.clone();
     tokio::spawn(async move {
         let _watcher = watcher; // the task owns the watcher: stays alive, no mem::forget
+        let mut retry_pending = boot_media_failed;
+        if boot_media_failed {
+            schedule_retry(&retry_tx, MEDIA_RETRY);
+        }
         while rx.recv().await.is_some() {
             debounce_wait(QUIET, &mut rx).await;
             let _guard = guard.clone().lock_owned().await;
@@ -139,16 +155,27 @@ pub fn spawn_ingest(cfg: phos_core::config::Config) {
             )
             .await
             {
-                Ok(r) => tracing::info!(
-                    "reconcile: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} media, {} failed",
-                    r.scanned,
-                    r.upserted,
-                    r.unchanged,
-                    r.swept,
-                    r.diagrams_rendered,
-                    r.media_units,
-                    r.failed.len()
-                ),
+                Ok(r) => {
+                    tracing::info!(
+                        "reconcile: {} scanned, {} upserted, {} unchanged, {} swept, {} diagrams, {} media, {} failed",
+                        r.scanned,
+                        r.upserted,
+                        r.unchanged,
+                        r.swept,
+                        r.diagrams_rendered,
+                        r.media_units,
+                        r.failed.len()
+                    );
+                    if r.media_error.is_some() {
+                        if !retry_pending {
+                            retry_pending = true;
+                            tracing::info!("media degraded — retry scheduled in 60s");
+                            schedule_retry(&retry_tx, MEDIA_RETRY);
+                        }
+                    } else {
+                        retry_pending = false;
+                    }
+                }
                 Err(e) => tracing::error!("reconcile pass failed: {e:#}"),
             }
         }
@@ -173,6 +200,18 @@ mod tests {
         assert!(
             started.elapsed() >= Duration::from_millis(700),
             "timer restarts on each event: 200 + 500 = 700ms minimum"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn schedule_retry_fires_after_delay() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
+        super::schedule_retry(&tx, Duration::from_millis(600));
+        let started = tokio::time::Instant::now();
+        rx.recv().await.unwrap();
+        assert!(
+            started.elapsed() >= Duration::from_millis(600),
+            "retry ping must not fire before the delay"
         );
     }
 
