@@ -170,3 +170,30 @@ test("successful run leaves no .tmp-* partial files behind", async () => {
   await walk(media);
   expect(leftovers).toEqual([]);
 });
+
+test("stale tmp files are swept from the job's media dir", async () => {
+  // A SIGKILL between encode and rename leaves {out}.tmp-{pid} litter; a
+  // later job pass over the same media dir must sweep it out of the way.
+  const media = path.join(root, "media7");
+  await fixture("content/blog/sweep/assets/pic.png", 800, 600);
+  const dir = path.join(media, "blog", "sweep");
+  await mkdir(dir, { recursive: true });
+  await Bun.write(path.join(dir, "dead-480.webp.tmp-999"), "partial");
+  const report = await run({
+    mediaRoot: media,
+    widths: WIDTHS,
+    jobs: [
+      {
+        kind: "blog",
+        slug: "sweep",
+        dir: path.join(root, "content/blog/sweep"),
+        images: ["assets/pic.png"],
+      },
+    ],
+  });
+  expect(report.units[0].images[0].error).toBeNull();
+  expect(await exists(path.join(dir, "dead-480.webp.tmp-999"))).toBe(false);
+  for (const v of report.units[0].images[0].variants) {
+    expect(await exists(path.join(media, v.relpath))).toBe(true);
+  }
+});

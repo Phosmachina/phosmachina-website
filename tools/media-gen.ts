@@ -4,7 +4,7 @@
 // Bulk mode: `bun media-gen.ts --content DIR --media-root DIR` discovers the
 // manifest by walking the content tree (used by `just media-build`).
 import { createHash } from "node:crypto";
-import { mkdir, readdir, rename, stat } from "node:fs/promises";
+import { mkdir, readdir, rename, rm, stat } from "node:fs/promises";
 import path from "node:path";
 import sharp from "sharp";
 
@@ -69,7 +69,24 @@ async function sha256(file: string): Promise<string> {
   return createHash("sha256").update(Buffer.from(await Bun.file(file).arrayBuffer())).digest("hex");
 }
 
+// Kill-leftover litter from atomic writes (final-name orphans are the Rust
+// side's business). Missing dir = nothing to sweep.
+async function sweepTmp(dir: string): Promise<void> {
+  let names: string[];
+  try {
+    names = await readdir(dir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    if (name.includes(".tmp-")) {
+      await rm(path.join(dir, name), { force: true }).catch(() => {});
+    }
+  }
+}
+
 async function transform(job: Job, mediaRoot: string, widths: number[]): Promise<UnitMedia> {
+  await sweepTmp(path.join(mediaRoot, job.kind, job.slug));
   const images: ImageMedia[] = [];
   for (const rel of [...job.images].sort()) {
     const src = path.join(job.dir, rel);
