@@ -178,6 +178,19 @@ pub async fn upsert_unit(
         .execute(&mut *tx)
         .await?;
     }
+    // Decision 20: only *replaced* files die. A re-upsert whose incoming
+    // set re-references a relpath (text-only reprocess — unchanged image
+    // bytes, same content hash, same relpaths) must not orphan that file:
+    // the fresh rows (and a bilingual sibling's) still point at it.
+    let new_paths: HashSet<&str> = u
+        .images
+        .iter()
+        .flat_map(|i| i.variants.iter().map(|v| v.relpath.as_str()))
+        .collect();
+    let orphan_files: Vec<String> = orphan_files
+        .into_iter()
+        .filter(|r| !new_paths.contains(r.as_str()))
+        .collect();
     tx.commit().await?;
     Ok(orphan_files)
 }

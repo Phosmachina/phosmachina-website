@@ -842,6 +842,59 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn per_image_media_error_is_reported_and_unit_degrades() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        // the tool's failure shape for one image: error set, no variants
+        let mgen = crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| {
+            Ok(serde_json::from_str(
+                r#"{"units":[{"kind":"blog","slug":"picpost","images":[
+                    {"relpath":"assets/pic.png","hash":"","error":"decode failed",
+                     "variants":[]}]}]}"#,
+            )
+            .unwrap())
+        });
+        let r = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            r.media_error.is_some(),
+            "per-image error surfaces in the report"
+        );
+        assert!(
+            r.media_error.as_deref().unwrap().contains("1 image(s)"),
+            "got: {:?}",
+            r.media_error
+        );
+        assert_eq!(r.upserted, 1, "unit still upserts, degraded to /c/");
+        assert_eq!(r.media_units, 0, "nothing was actually stored");
+        let html: (String,) = sqlx::query_as("SELECT rendered_html FROM units")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(html.0.contains(r#"src="/c/blog/picpost/assets/pic.png""#));
+        assert!(!html.0.contains("<picture>"));
+        let (rows,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM media_images")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
     async fn image_set_change_unlinks_replaced_variant_files() {
         let pool = pool().await;
         let root = TempDir::new().unwrap();
@@ -892,6 +945,62 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(variants, 2, "only the new set's rows remain");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn text_only_reprocess_keeps_still_referenced_variant_files() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let mroot = media_root(&root);
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        // simulate the first pass's files on disk (FnMediaGen writes nothing)
+        let live = mroot.join("blog/picpost/h1-480.webp");
+        fs::create_dir_all(live.parent().unwrap()).unwrap();
+        fs::write(&live, b"variant").unwrap();
+        // text-only edit: same image bytes -> the tool reports the SAME
+        // relpaths; the re-upsert replaces rows, not files (decision 20)
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\nNew body ![alt](assets/pic.png)\n").unwrap();
+        let report = reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            live.exists(),
+            "still-referenced variant file must survive re-upsert"
+        );
+        let (variants,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM media_variants mv JOIN media_images mi ON mi.id = mv.image_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(variants, 4, "the identical image set's rows remain");
+        assert_eq!(report.upserted, 1);
+        assert_eq!(report.media_units, 1);
     }
 
     #[tokio::test]
