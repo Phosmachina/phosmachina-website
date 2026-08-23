@@ -24,14 +24,14 @@ ok()   { echo "ok: $*"; }
 poll_until() { # poll_until <max-seconds> <desc> <cmd...>
   local n="$1" desc="$2"; shift 2
   for _ in $(seq 1 "$n"); do if "$@" >/dev/null 2>&1; then return 0; fi; sleep 1; done
-  fail "timeout: $desc"
+  return 1
 }
 code() { curl -s -o /dev/null -w '%{http_code}' "$1"; }
 # gone <url>: 404 predicate as a helper — "$(code ...)" inline in a poll_until
 # argument list would be expanded ONCE (bash command substitution happens at
 # invocation), freezing the pre-sweep 200 and deadlocking the poll.
 gone() { [ "$(code "$1")" = "404" ]; }
-dirempty() { [ -z "$(ls -A "$1" 2>/dev/null)" ]; }
+dirempty() { [ -d "$1" ] && [ -z "$(ls -A "$1" 2>/dev/null)" ]; }
 
 # --- fixtures ---------------------------------------------------------------
 "$BUN" "$ROOT/tools/fixture.ts" "$WORK/pic.png" 2000 1000
@@ -66,14 +66,20 @@ date = 2026-08-21
 EOF
 
 # --- boot --------------------------------------------------------------------
+# Pre-build so a cargo compile can't eat the boot-poll window, then run the
+# binary directly; on boot failure show the server log tail for diagnosis.
 cd "$ROOT"
+cargo build -q -p phos-web || fail "cargo build -p phos-web failed"
 DATABASE_URL="$DB_URL" CONTENT_DIR="$CONTENT" MEDIA_DIR="$MEDIA" \
 KROKI_URL="http://127.0.0.1:1" PHOS_BIND="127.0.0.1:$PORT" PHOS_DEV=1 \
 MEDIA_GEN_BUN="$BUN" MEDIA_GEN_TOOL="$ROOT/tools/media-gen.ts" \
-  cargo run -q -p phos-web > "$WORK/server.log" 2>&1 &
+  "$ROOT/target/debug/phos-web" > "$WORK/server.log" 2>&1 &
 SERVER_PID=$!
-poll_until 60 "server did not come up ($(tail -5 "$WORK/server.log"))" \
-  curl -fsS "$BASE/healthz"
+poll_until 60 "server boot" curl -fsS "$BASE/healthz" || {
+  echo "--- server.log tail ---" >&2
+  tail -20 "$WORK/server.log" >&2
+  fail "server did not come up"
+}
 ok "server up, healthz 200"
 
 # --- pages & media -----------------------------------------------------------
@@ -119,13 +125,16 @@ date = 2026-08-21
 
 En direct.
 EOF
-poll_until 20 "watcher did not ingest live unit" curl -fsS "$BASE/fr/blog/live-unit"
+poll_until 20 "watcher did not ingest live unit" curl -fsS "$BASE/fr/blog/live-unit" \
+  || fail "watcher did not ingest live unit"
 ok "watcher live publish"
 
 rm -rf "$CONTENT/blog/post-fr"
 poll_until 20 "sweep did not 404 deleted unit" \
-  gone "$BASE/fr/blog/post-fr"
-poll_until 20 "variant files removed by sweep GC" dirempty "$MEDIA/blog/post-fr"
+  gone "$BASE/fr/blog/post-fr" \
+  || fail "sweep did not 404 deleted unit"
+poll_until 20 "variant files removed by sweep GC" dirempty "$MEDIA/blog/post-fr" \
+  || fail "variant files not removed by sweep GC"
 ok "delete sweep + media file GC"
 
 # --- SIGTERM graceful drain ----------------------------------------------------

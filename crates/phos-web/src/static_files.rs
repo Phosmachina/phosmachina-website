@@ -185,16 +185,21 @@ async fn serve_from_dir(
             let svc = ServeDir::new(root);
             match svc.oneshot(req).await {
                 Ok(mut res) => {
-                    let headers = res.headers_mut();
-                    headers.insert(
-                        header::CACHE_CONTROL,
-                        HeaderValue::from_static(cache_control),
-                    );
-                    if nosniff {
+                    // Cache headers describe cacheable representations only:
+                    // a 404 (existing directory, served by ServeDir) must not
+                    // be frozen immutable upstream.
+                    if res.status().is_success() || res.status() == StatusCode::NOT_MODIFIED {
+                        let headers = res.headers_mut();
                         headers.insert(
-                            header::HeaderName::from_static("x-content-type-options"),
-                            HeaderValue::from_static("nosniff"),
+                            header::CACHE_CONTROL,
+                            HeaderValue::from_static(cache_control),
                         );
+                        if nosniff {
+                            headers.insert(
+                                header::HeaderName::from_static("x-content-type-options"),
+                                HeaderValue::from_static("nosniff"),
+                            );
+                        }
                     }
                     res.map(axum::body::Body::new)
                 }
@@ -362,6 +367,42 @@ mod tests {
                 "{evil} must not leak"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn media_404s_carry_no_cache_headers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Existing DIRECTORY (no index.html): ServeDir answers 404 — the
+        // response must not advertise immutable caching or nosniff.
+        std::fs::create_dir_all(tmp.path().join("blog/hello")).unwrap();
+        let app = static_routes().with_state(state_with_media(tmp.path(), tmp.path()));
+        let res = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/m/blog/hello/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(
+            res.headers().get("cache-control").is_none(),
+            "directory 404 must not advertise immutable caching"
+        );
+        let res = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/m/blog/nope/missing-480.webp")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), axum::http::StatusCode::NOT_FOUND);
+        assert!(res.headers().get("cache-control").is_none());
+        assert!(res.headers().get("x-content-type-options").is_none());
     }
 
     #[tokio::test]
