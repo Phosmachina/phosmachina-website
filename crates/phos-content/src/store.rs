@@ -15,6 +15,7 @@ pub struct UnitToStore<'a> {
     pub tags: &'a [String],
     pub draft: bool,
     pub content_hash: &'a str,
+    pub lang_hash: &'a str,
     pub rendered_html: &'a str,
     pub body_source: &'a str,
     pub diagram_hashes: &'a [String],
@@ -76,18 +77,21 @@ pub async fn upsert_unit(
     sqlx::query(
         r#"INSERT INTO units (
                source_path, kind, slug, lang, title, published_at, tags, draft,
-               content_hash, rendered_html, tsv, updated_at
+               content_hash, rendered_html, tsv, lang_hash, updated_at
            ) VALUES (
                $1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
                to_tsvector(CASE $4::text WHEN 'fr' THEN 'french' ELSE 'english' END::regconfig, $5 || ' ' || $11),
-               now()
+               $12, now()
            )
            ON CONFLICT (source_path) DO UPDATE SET
                kind = EXCLUDED.kind, slug = EXCLUDED.slug, lang = EXCLUDED.lang,
                title = EXCLUDED.title, published_at = EXCLUDED.published_at,
                tags = EXCLUDED.tags, draft = EXCLUDED.draft,
                content_hash = EXCLUDED.content_hash, rendered_html = EXCLUDED.rendered_html,
-               tsv = EXCLUDED.tsv, updated_at = now()"#,
+               tsv = EXCLUDED.tsv,
+               lang_hash = EXCLUDED.lang_hash,
+               updated_at = CASE WHEN units.lang_hash IS DISTINCT FROM EXCLUDED.lang_hash
+                                 THEN now() ELSE units.updated_at END"#,
     )
     .bind(u.source_path)
     .bind(u.kind)
@@ -100,6 +104,7 @@ pub async fn upsert_unit(
     .bind(u.content_hash)
     .bind(u.rendered_html)
     .bind(u.body_source)
+    .bind(u.lang_hash)
     .execute(&mut *tx)
     .await?;
 
@@ -261,6 +266,7 @@ mod tests {
             tags: &[],
             draft: false,
             content_hash: hash,
+            lang_hash: "lh",
             rendered_html: "<p>running cows</p>",
             body_source: "running cows",
             diagram_hashes: &[],
@@ -355,6 +361,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(t.0, "Hello v2");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn lang_hash_gates_updated_at_bumps() {
+        let pool = pool().await;
+        upsert_unit(&pool, &rec("blog/hello/index.md", "fr", "h1"), &[])
+            .await
+            .unwrap();
+        let (u1,): (String,) = sqlx::query_as(
+            "SELECT updated_at::text FROM units WHERE source_path = 'blog/hello/index.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        // reprocess with a DIFFERENT unit hash but the SAME lang text
+        // (asset-only change / degraded retry): updated_at preserved bit-for-bit
+        let mut same_lang = rec("blog/hello/index.md", "fr", "h2");
+        same_lang.title = "Hello v2";
+        upsert_unit(&pool, &same_lang, &[]).await.unwrap();
+        let (u2,): (String,) = sqlx::query_as(
+            "SELECT updated_at::text FROM units WHERE source_path = 'blog/hello/index.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(u1, u2, "lang text unchanged -> timestamp preserved exactly");
+        // lang text edit: bump
+        let mut edited = rec("blog/hello/index.md", "fr", "h3");
+        edited.lang_hash = "lh-edited";
+        upsert_unit(&pool, &edited, &[]).await.unwrap();
+        let (u3,): (String,) = sqlx::query_as(
+            "SELECT updated_at::text FROM units WHERE source_path = 'blog/hello/index.md'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_ne!(u2, u3, "lang hash changed -> timestamp bumped");
     }
 
     #[tokio::test]

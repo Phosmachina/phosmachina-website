@@ -242,6 +242,7 @@ async fn process_unit(
         tags: &fm.tags,
         draft: fm.draft,
         content_hash: &su.unit_hash,
+        lang_hash: &su.lang_hash,
         rendered_html: &rendered.html,
         body_source: &body,
         diagram_hashes: &rendered.attempted_hashes,

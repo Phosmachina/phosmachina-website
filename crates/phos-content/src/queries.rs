@@ -243,6 +243,7 @@ mod tests {
                 tags,
                 draft,
                 content_hash: &format!("h-{slug}-{lang}"),
+                lang_hash: "lh",
                 rendered_html: html,
                 body_source: title,
                 diagram_hashes: &[],

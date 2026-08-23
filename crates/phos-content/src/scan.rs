@@ -19,6 +19,9 @@ pub struct ScannedUnit {
     /// `None` for plain `index.md`, whose lang comes from front-matter.
     pub lang: Option<Lang>,
     pub unit_hash: String,
+    /// SHA-256 of this unit's OWN index file (decision 19 amended: gates
+    /// `updated_at` bumps — the dir-wide `unit_hash` gates reprocessing).
+    pub lang_hash: String,
 }
 
 impl ScannedUnit {
@@ -194,6 +197,7 @@ pub fn scan(root: &Path) -> Result<Vec<ScannedUnit>, ScanError> {
             slug: slug.into_owned(),
             lang: file_lang,
             unit_hash: hash_unit(&dir)?,
+            lang_hash: sha256_hex(&std::fs::read(entry.path())?),
             dir,
         });
     }
@@ -384,6 +388,36 @@ mod tests {
         assert_eq!(
             scan(a.path()).unwrap()[0].unit_hash,
             scan(b.path()).unwrap()[0].unit_hash
+        );
+    }
+
+    #[test]
+    fn lang_hash_tracks_own_index_file_only() {
+        let root = TempDir::new().unwrap();
+        suffixed(&root, "blog", "hello", "index.fr.md", &front("fr"));
+        suffixed(&root, "blog", "hello", "index.en.md", &front("en"));
+        let found = scan(root.path()).unwrap();
+        // source_path sort: index.en.md first
+        let (en_before, fr_before) = (found[0].lang_hash.clone(), found[1].lang_hash.clone());
+        assert_ne!(en_before, fr_before, "two different files, two lang hashes");
+        // edit ONLY the fr file: fr lang_hash + both unit hashes change, en lang_hash does not
+        fs::write(
+            root.path().join("blog/hello/index.fr.md"),
+            "+++\ntitle = \"B\"\nlang = \"fr\"\ndate = 2026-01-01\n+++\n\nChangé\n",
+        )
+        .unwrap();
+        let (unit_before_en, unit_before_fr) =
+            (found[0].unit_hash.clone(), found[1].unit_hash.clone());
+        let after = scan(root.path()).unwrap();
+        assert_eq!(after[0].lang_hash, en_before, "en file untouched");
+        assert_ne!(after[1].lang_hash, fr_before, "fr file edited");
+        assert_ne!(
+            after[0].unit_hash, unit_before_en,
+            "dir-wide hash covers both"
+        );
+        assert_ne!(
+            after[1].unit_hash, unit_before_fr,
+            "dir-wide hash covers both"
         );
     }
 
