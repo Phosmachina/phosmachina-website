@@ -68,11 +68,13 @@ pub async fn units_with_missing_diagrams(pool: &PgPool) -> Result<HashSet<String
 
 /// One transaction: unit upsert (FTS computed in SQL, spec §5.2), junction
 /// replace, diagram inserts. `updated_at` is set explicitly (no trigger).
+/// Returns the replaced units' variant relpaths (media-root-relative) for
+/// post-commit unlink.
 pub async fn upsert_unit(
     pool: &PgPool,
     u: &UnitToStore<'_>,
     svgs: &[(String, String)],
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<String>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     sqlx::query(
         r#"INSERT INTO units (
@@ -125,6 +127,20 @@ pub async fn upsert_unit(
         .execute(&mut *tx)
         .await?;
     }
+    // Collect + delete variant rows BEFORE the media_images delete: the
+    // cascade would otherwise kill them first and return an empty set.
+    let orphan_files: Vec<String> = sqlx::query_as(
+        "DELETE FROM media_variants v USING media_images i \
+         WHERE v.image_id = i.id \
+           AND i.unit_id = (SELECT id FROM units WHERE source_path = $1) \
+         RETURNING v.relpath",
+    )
+    .bind(u.source_path)
+    .fetch_all(&mut *tx)
+    .await?
+    .into_iter()
+    .map(|(r,)| r)
+    .collect();
     sqlx::query(
         "DELETE FROM media_images WHERE unit_id = (SELECT id FROM units WHERE source_path = $1)",
     )
@@ -162,7 +178,8 @@ pub async fn upsert_unit(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await
+    tx.commit().await?;
+    Ok(orphan_files)
 }
 
 /// Result of the sweep: dead unit count plus the media-root-relative paths

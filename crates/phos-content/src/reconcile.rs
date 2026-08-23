@@ -15,6 +15,9 @@ pub struct ReconcileReport {
     pub swept: usize,
     pub diagrams_rendered: usize,
     pub media_units: usize,
+    /// Set when the media pass degraded (spawn failure or any per-image
+    /// error) — drives the ingest loop's delayed retry (decision 20, plan D).
+    pub media_error: Option<String>,
     pub failed: Vec<(String, String)>,
 }
 
@@ -108,6 +111,7 @@ pub async fn reconcile(
                         .iter()
                         .map(|u| ((u.kind.clone(), u.slug.clone()), u))
                         .collect();
+                    let mut errored_images = 0usize;
                     for su in &needs_work {
                         let Some(unit_rep) =
                             by_key.get(&(su.kind.as_str().to_string(), su.slug.clone()))
@@ -118,6 +122,7 @@ pub async fn reconcile(
                         let mut to_store = Vec::new();
                         for img in &unit_rep.images {
                             if img.error.is_some() {
+                                errored_images += 1;
                                 continue; // retried next pass via relpath check
                             }
                             render_map.insert(
@@ -149,16 +154,21 @@ pub async fn reconcile(
                                     .collect(),
                             });
                         }
-                        if !to_store.is_empty() {
-                            report.media_units += 1;
-                        }
                         images_by_unit.insert(su.source_path.clone(), render_map);
                         store_images.insert(su.source_path.clone(), to_store);
                     }
+                    if errored_images > 0 {
+                        report.media_error = Some(format!(
+                            "{errored_images} image(s) errored in media-gen report"
+                        ));
+                    }
                 }
-                Err(e) => tracing::error!(
-                    "media-gen failed: {e} — images degrade to /c/ and retry next pass"
-                ),
+                Err(e) => {
+                    tracing::error!(
+                        "media-gen failed: {e} — images degrade to /c/ and retry next pass"
+                    );
+                    report.media_error = Some(e.to_string());
+                }
             }
         }
     }
@@ -179,9 +189,13 @@ pub async fn reconcile(
         )
         .await
         {
-            Ok(diagrams) => {
+            Ok((diagrams, orphans)) => {
                 report.upserted += 1;
                 report.diagrams_rendered += diagrams;
+                if !to_store.is_empty() {
+                    report.media_units += 1;
+                }
+                unlink_media_files(media_root, &orphans);
             }
             Err(e) => report.failed.push((su.source_path.clone(), e.to_string())),
         }
@@ -189,7 +203,15 @@ pub async fn reconcile(
 
     let swept = store::sweep(pool, &live).await?;
     report.swept = swept.units as usize;
-    for rel in &swept.media_files {
+    unlink_media_files(media_root, &swept.media_files);
+    store::gc_diagrams(pool).await?;
+    Ok(report)
+}
+
+/// Best-effort unlink of media-root-relative variant files (sweep deaths and
+/// re-upsert replacements share it). NotFound is fine — races a manual wipe.
+fn unlink_media_files(media_root: &Path, rels: &[String]) {
+    for rel in rels {
         let file = media_root.join(rel);
         if let Err(e) = std::fs::remove_file(&file)
             && e.kind() != std::io::ErrorKind::NotFound
@@ -197,11 +219,10 @@ pub async fn reconcile(
             tracing::warn!("cannot remove variant file {}: {e}", file.display());
         }
     }
-    store::gc_diagrams(pool).await?;
-    Ok(report)
 }
 
-/// Render + store one unit; returns the number of newly rendered diagrams.
+/// Render + store one unit; returns the number of newly rendered diagrams
+/// plus the replaced variant relpaths (orphan files to unlink post-commit).
 async fn process_unit(
     pool: &sqlx::PgPool,
     su: &crate::scan::ScannedUnit,
@@ -210,7 +231,7 @@ async fn process_unit(
     known_diagrams: &HashSet<String>,
     media_images: &HashMap<String, ImageVariants>,
     store_images: &[store::ImageToStore],
-) -> anyhow::Result<usize> {
+) -> anyhow::Result<(usize, Vec<String>)> {
     let raw = std::fs::read_to_string(su.dir.join(su.index_file()))?;
     let (fm, body) = split_front_matter(&raw).map_err(|e| anyhow::anyhow!("{e}"))?;
     // Bilingual layout: the filename lang backs up an absent front-matter
@@ -248,8 +269,8 @@ async fn process_unit(
         diagram_hashes: &rendered.attempted_hashes,
         images: store_images,
     };
-    store::upsert_unit(pool, &rec, &rendered.svg_pairs()).await?;
-    Ok(rendered.diagrams.len())
+    let orphans = store::upsert_unit(pool, &rec, &rendered.svg_pairs()).await?;
+    Ok((rendered.diagrams.len(), orphans))
 }
 
 #[cfg(test)]
@@ -347,6 +368,18 @@ mod tests {
         .unwrap()
     }
 
+    fn ok_report2() -> crate::media::Report {
+        // Replacement image set: different hash "h2", different relpaths
+        serde_json::from_str(
+            r#"{"units":[{"kind":"blog","slug":"picpost","images":[
+                {"relpath":"assets/pic.png","hash":"h2","error":null,
+                 "variants":[
+                   {"width":480,"format":"webp","relpath":"blog/picpost/h2-480.webp"},
+                   {"width":480,"format":"avif","relpath":"blog/picpost/h2-480.avif"}]}]}]}"#,
+        )
+        .unwrap()
+    }
+
     #[tokio::test]
     async fn missing_content_dir_is_an_error_not_a_wipe() {
         let pool =
@@ -398,6 +431,7 @@ mod tests {
                 swept: 0,
                 diagrams_rendered: 1,
                 media_units: 0,
+                media_error: None,
                 failed: vec![]
             }
         );
@@ -444,6 +478,61 @@ mod tests {
         .map(|(lang,)| lang)
         .collect();
         assert_eq!(langs, ["en", "fr"], "two units, langs from filenames");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn lang_edit_bumps_only_that_languages_updated_at() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        write_bilingual_unit(&root, "hello");
+        reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
+        let stamps: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lang, updated_at::text FROM units WHERE slug = 'hello' ORDER BY lang",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        // edit ONLY the fr text
+        fs::write(
+            root.path().join("blog/hello/index.fr.md"),
+            "+++\ntitle = \"Billet hello v2\"\ndate = 2026-08-17\n+++\n\n# hello fr v2\n",
+        )
+        .unwrap();
+        reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &crate::media::test_helpers::StubMediaGen,
+            "",
+        )
+        .await
+        .unwrap();
+        let after: Vec<(String, String)> = sqlx::query_as(
+            "SELECT lang, updated_at::text FROM units WHERE slug = 'hello' ORDER BY lang",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let old_fr = &stamps.iter().find(|(l, _)| l == "fr").unwrap().1;
+        let old_en = &stamps.iter().find(|(l, _)| l == "en").unwrap().1;
+        let new_fr = &after.iter().find(|(l, _)| l == "fr").unwrap().1;
+        let new_en = &after.iter().find(|(l, _)| l == "en").unwrap().1;
+        assert_ne!(old_fr, new_fr, "edited lang's feed timestamp bumped");
+        assert_eq!(
+            old_en, new_en,
+            "untouched lang's feed timestamp preserved (D19 amended)"
+        );
     }
 
     #[tokio::test]
@@ -707,6 +796,102 @@ mod tests {
         .unwrap();
         assert_eq!(r2.upserted, 1, "degraded media unit must be reprocessed");
         assert_eq!(r2.media_units, 1);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn media_error_is_reported_then_cleared() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let failing = crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| {
+            Err("bun missing".into())
+        });
+        let r1 = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &failing,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            r1.media_error.is_some(),
+            "spawn failure surfaces in the report"
+        );
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        let r2 = reconcile(
+            &pool,
+            root.path(),
+            &media_root(&root),
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(r2.media_error.is_none(), "recovered pass clears it");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires `just dev-infra && just db-reset`"]
+    async fn image_set_change_unlinks_replaced_variant_files() {
+        let pool = pool().await;
+        let root = TempDir::new().unwrap();
+        let mroot = media_root(&root);
+        let dir = root.path().join("blog/picpost");
+        fs::create_dir_all(dir.join("assets")).unwrap();
+        fs::write(dir.join("index.md"),
+            "+++\ntitle = \"Pics\"\nlang = \"fr\"\ndate = 2026-08-21\n+++\n\n![alt](assets/pic.png)\n").unwrap();
+        fs::write(dir.join("assets/pic.png"), b"png-bytes").unwrap();
+        let mgen =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report()));
+        reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen,
+            "",
+        )
+        .await
+        .unwrap();
+        // simulate the first pass's files on disk (FnMediaGen writes nothing)
+        let old = mroot.join("blog/picpost/h1-480.webp");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, b"variant").unwrap();
+        // re-process with a changed image set (edit source -> dir hash changes)
+        fs::write(dir.join("assets/pic.png"), b"OTHER").unwrap();
+        let mgen2 =
+            crate::media::test_helpers::FnMediaGen(|_: &crate::media::Manifest| Ok(ok_report2()));
+        reconcile(
+            &pool,
+            root.path(),
+            &mroot,
+            &crate::kroki::test_helpers::StubRenderer,
+            &mgen2,
+            "",
+        )
+        .await
+        .unwrap();
+        assert!(
+            !old.exists(),
+            "replaced variant file unlinked with its rows"
+        );
+        let (variants,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM media_variants mv JOIN media_images mi ON mi.id = mv.image_id",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(variants, 2, "only the new set's rows remain");
     }
 
     #[tokio::test]
