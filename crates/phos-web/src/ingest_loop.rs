@@ -1,5 +1,7 @@
 use phos_content::reconcile::ReconcileReport;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 const QUIET: Duration = Duration::from_millis(500);
@@ -68,10 +70,13 @@ pub async fn debounce_wait(quiet: Duration, rx: &mut tokio::sync::mpsc::Receiver
     }
 }
 
-fn schedule_retry(tx: &tokio::sync::mpsc::Sender<()>, delay: Duration) {
+fn schedule_retry(pending: &Arc<AtomicBool>, tx: &tokio::sync::mpsc::Sender<()>, delay: Duration) {
     let tx = tx.clone();
+    let pending = Arc::clone(pending);
     tokio::spawn(async move {
         tokio::time::sleep(delay).await;
+        // Clear BEFORE the ping so the pass the ping triggers can re-arm on failure.
+        pending.store(false, Ordering::SeqCst);
         let _ = tx.try_send(());
     });
 }
@@ -136,9 +141,13 @@ pub fn spawn_ingest(cfg: phos_core::config::Config, boot_media_failed: bool) {
     let retry_tx = tx.clone();
     tokio::spawn(async move {
         let _watcher = watcher; // the task owns the watcher: stays alive, no mem::forget
-        let mut retry_pending = boot_media_failed;
+        // Invariant: retry_pending is true iff a retry timer is counting
+        // down. Only the timer task clears it (right before its ping), so
+        // the pass a retry triggers can re-arm on failure — self-heal
+        // survives outages longer than one retry.
+        let retry_pending = Arc::new(AtomicBool::new(boot_media_failed));
         if boot_media_failed {
-            schedule_retry(&retry_tx, MEDIA_RETRY);
+            schedule_retry(&retry_pending, &retry_tx, MEDIA_RETRY);
         }
         while rx.recv().await.is_some() {
             debounce_wait(QUIET, &mut rx).await;
@@ -167,13 +176,10 @@ pub fn spawn_ingest(cfg: phos_core::config::Config, boot_media_failed: bool) {
                         r.failed.len()
                     );
                     if r.media_error.is_some() {
-                        if !retry_pending {
-                            retry_pending = true;
+                        if !retry_pending.swap(true, Ordering::SeqCst) {
                             tracing::info!("media degraded — retry scheduled in 60s");
-                            schedule_retry(&retry_tx, MEDIA_RETRY);
+                            schedule_retry(&retry_pending, &retry_tx, MEDIA_RETRY);
                         }
-                    } else {
-                        retry_pending = false;
                     }
                 }
                 Err(e) => tracing::error!("reconcile pass failed: {e:#}"),
@@ -206,12 +212,17 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn schedule_retry_fires_after_delay() {
         let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(4);
-        super::schedule_retry(&tx, Duration::from_millis(600));
+        let pending = Arc::new(AtomicBool::new(true));
+        super::schedule_retry(&pending, &tx, Duration::from_millis(600));
         let started = tokio::time::Instant::now();
         rx.recv().await.unwrap();
         assert!(
             started.elapsed() >= Duration::from_millis(600),
             "retry ping must not fire before the delay"
+        );
+        assert!(
+            !pending.load(Ordering::SeqCst),
+            "timer firing clears pending-ness, so the next failing pass can re-arm"
         );
     }
 
