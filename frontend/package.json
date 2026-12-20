@@ -10,7 +10,7 @@
     "fingerprint": "bun run scripts/fingerprint.ts",
     "build": "bun run build:js && bun run build:css && bun run fingerprint",
     "watch": "bun run watch:js & bun run watch:css & wait",
-    "test": "bun test src"
+    "test": "bun test src scripts"
   },
   "dependencies": { "three": "*" },
   "devDependencies": { "sass": "*", "@types/three": "*" }

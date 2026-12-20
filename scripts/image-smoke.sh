@@ -4,7 +4,8 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-BUN="/home/michel/.bun/bin/bun"
+BUN="${BUN:-bun}"
+IMAGE="${PHOS_SMOKE_IMAGE:-phosmachina:dev}"
 NET="phos-smoke-$$"; PG="phos-pg-$$"; APP="phos-app-$$"
 PORT=3998
 WORK="$(mktemp -d /tmp/phos-smoke.XXXXXX)"
@@ -45,7 +46,7 @@ docker run -d --name "$APP" --network "$NET" -p "127.0.0.1:$PORT:3000" \
   -e DATABASE_URL=postgres://phos:password@$PG:5432/phosmachina \
   -e KROKI_URL=http://127.0.0.1:1 \
   -v "$WORK/content:/app/content" -v "$WORK/media:/app/media" \
-  phosmachina:dev >/dev/null
+  "$IMAGE" >/dev/null
 
 for _ in $(seq 1 45); do curl -fsS "http://127.0.0.1:$PORT/healthz" >/dev/null 2>&1 && break; sleep 1
 done
@@ -58,10 +59,8 @@ VURL="$(grep -o '/m/blog/picpost/[0-9a-f]*-480[.]webp' "$WORK/page.html" | head 
 [ -n "$VURL" ] && curl -fsS "http://127.0.0.1:$PORT$VURL" >/dev/null || fail "variant not served in image"
 ok "media-gen works inside the image (picture + variant)"
 
-# bun's --entry-naming hash is base36 (e.g. main-04weq6mg.js), while the
-# fingerprinted CSS uses sha-256 hex — [0-9a-z] covers both.
-grep -q 'main-[0-9a-z]*\.\(js\|css\)' "$WORK/page.html" || fail "hashed entries not referenced"
-curl -fsS "http://127.0.0.1:$PORT/static/$(grep -o 'main-[0-9a-z]*\.js' "$WORK/page.html" | head -1)" >/dev/null || fail "hashed JS not embedded"
-ok "hashed assets embedded"
+# Verify both real entry references, using the same checker as the Docker-free tests.
+"$BUN" "$ROOT/scripts/check-image-assets.ts" "$WORK/page.html" \
+  "http://127.0.0.1:$PORT/fr/blog/picpost" || fail "hashed assets not served"
 
 echo "SMOKE PASS"

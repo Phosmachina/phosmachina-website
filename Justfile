@@ -36,8 +36,8 @@ db-reset:
 check:
     cargo check --workspace
 
-# Full test suite: Rust workspace (Docker-free) + frontend + tools (bun)
-test: test-rust test-frontend test-tools
+# Full test suite: Rust workspace + frontend + tools + review checks (Docker-free)
+test: test-rust test-frontend test-tools test-smoke-assets test-review-checks
 
 test-rust:
     cargo test --workspace
@@ -49,6 +49,12 @@ test-frontend:
 test-tools:
     cd tools && PATH="/home/michel/.bun/bin:$PATH" /home/michel/.bun/bin/bun test
 
+test-smoke-assets:
+    PATH="/home/michel/.bun/bin:$PATH" bun test scripts/check-image-assets.test.ts
+
+test-review-checks:
+    PATH="/home/michel/.bun/bin:$PATH" bun test scripts/review-checks.test.ts
+
 # End-to-end: real server + test DB + temp content/media (needs dev-infra + db-reset)
 e2e:
     bash scripts/e2e.sh
@@ -59,7 +65,7 @@ image:
 
 # Run the image against a throwaway postgres and verify pages + media
 image-smoke: image
-    bash scripts/image-smoke.sh
+    PATH="/home/michel/.bun/bin:$PATH" bash scripts/image-smoke.sh
 
 # DB-backed integration tests (requires `just dev-infra && just db-reset`)
 test-integration:

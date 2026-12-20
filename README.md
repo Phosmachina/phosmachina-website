@@ -16,9 +16,64 @@ just dev-rust-watch             # bacon run -p phos-web  (cargo install bacon --
 
 just build-assets               # one-off bundle into frontend/dist/static (served at /static via rust-embed)
 
-just check && just test         # Docker-free suites (frontend fragments: bun test in frontend/)
+just check && just test         # Docker-free suites (frontend: bun run test in frontend/)
 just test-integration           # DB-backed, serialized — requires dev-infra + db-reset first
 ```
+
+## Asynchronous review checks
+
+`just test-frontend` runs the frontend fragments and CSS fingerprint tests.
+`just test-smoke-assets` exercises the image asset checker without Docker or
+network access. `just test-review-checks` checks selection validation and the
+producer’s behaviour when no Docker job is enabled. The smoke test uses that same checker on the HTML served by
+the container. The stylesheet `href` and module script `src` must each resolve
+to a same-origin fingerprinted entry and return a non-empty HTTP 200 response
+with the expected content type.
+
+From a clean checkout, with Git and Bun on `PATH`, produce a version 1 review
+report for the checked-out revision. Keep the report and its evidence logs in
+a directory outside the checkout (or ignored by Git).
+
+```bash
+artifacts=$(mktemp -d)
+bun scripts/review-checks.ts --subject local-landing --base master \
+  --output "$artifacts/report.json"
+```
+
+In CI, pass the review subject (e.g. `pr-123`) and the corresponding base Git
+SHA. The script resolves the base and records the full SHA of `HEAD`, runs both
+Docker-free checks, and writes one JSON report for project `phosmachina`. The
+`evidence` paths are relative to the report directory. Preserve that directory
+with the JSON and its `review-evidence-*` logs as job artifacts, including when
+the command exits nonzero. A failed or unavailable required check makes the
+command exit nonzero. The producer requires a clean checkout. The separate
+`image-smoke` check has status `unverified` unless explicitly enabled.
+
+When the review queue provides a v1 selection, pass its file with
+`--selection "$artifacts/selection.json"`. The selection uses the same report
+identity (`version`, `project`, `subject`, `base`, `head`) and a subset of the
+known checks containing only `id`, `profile`, `question` and `context`. The
+producer validates every field and rejects duplicates before running any test.
+Only the selected checks run and appear in the report. An image-only selection
+without `--image-smoke` yields only an `unverified` image check and starts no
+Docker job. A selection must contain 1 to 128 checks under the shared contract.
+The producer rejects an empty selection. The queue skips the producer when
+there is no remaining work.
+
+For a future isolated CI job with Docker, install the host-side fixture tool's
+dependencies (`cd tools && bun install --frozen-lockfile`), then run the same
+command from the repository root with `--image-smoke`. This builds a fresh image
+under a unique tag and starts its own temporary Postgres and app containers on
+an isolated network (requires loopback port 3998 to be free). It includes the
+build and smoke logs in the report evidence and removes the temporary image tag.
+A build or smoke failure results in a nonzero exit. The resulting local files
+are ready for ingestion by the review queue.
+
+For future landing-page reviews, run this producer on each landing PR's exact
+head and pass its report to the shared asynchronous review process. It covers
+frontend tests and the common page shell's fingerprinted entries. Visual,
+interaction and landing-specific behavior will need their own checks as the
+landing evolves.
 
 ## Configuration
 
