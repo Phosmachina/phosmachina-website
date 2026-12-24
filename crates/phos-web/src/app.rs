@@ -68,8 +68,6 @@ async fn minify_html_mw(State(state): State<AppState>, request: Request, next: N
 }
 
 pub fn build_router(state: AppState) -> axum::Router {
-    // `mut` is only exercised by the #[cfg(test)] fixture route below.
-    #[cfg_attr(not(test), allow(unused_mut))]
     let mut router = axum::Router::<AppState>::new()
         .route("/", axum::routing::get(pages::root))
         .route("/fr", axum::routing::get(pages::home))
@@ -100,6 +98,10 @@ pub fn build_router(state: AppState) -> axum::Router {
         // Static families ride on the app router too (spec §5.4): when
         // STATIC_ORIGIN is unset everything is same-origin.
         .merge(static_files::static_routes());
+    for lang in [phos_core::Lang::Fr, phos_core::Lang::En] {
+        let path = pages::unit_path(&lang, "blog", pages::FEED_SLUG);
+        router = router.route(&path, axum::routing::get(pages::feed_named_post));
+    }
     // The B1 placeholder index is gone; the minify middleware contract keeps
     // its own fixture instead. NOT a design (spec §2).
     #[cfg(test)]

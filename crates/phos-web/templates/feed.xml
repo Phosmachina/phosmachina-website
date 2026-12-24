@@ -8,8 +8,8 @@
 {%- for e in entries %}
   <entry>
     <title>{{ e.title }}</title>
-    <id>{{ public_origin }}{{ prefix }}/blog/{{ e.slug }}</id>
-    <link rel="alternate" href="{{ public_origin }}{{ prefix }}/blog/{{ e.slug }}"/>
+    <id>{{ public_origin }}{{ e.path }}</id>
+    <link rel="alternate" href="{{ public_origin }}{{ e.path }}"/>
     <published>{{ e.published_rfc3339 }}</published>
     <updated>{{ e.updated_rfc3339 }}</updated>
   </entry>

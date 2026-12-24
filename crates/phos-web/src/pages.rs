@@ -78,6 +78,7 @@ impl Ui {
 /// Minimal per-page i18n wording (identity comes later via POC ports).
 pub struct Texts {
     pub recent: String,
+    pub no_posts: String,
     pub section: String,
     pub empty: String,
     pub not_found: String,
@@ -93,6 +94,7 @@ impl Texts {
         match lang {
             Lang::Fr => Texts {
                 recent: "Derniers billets".into(),
+                no_posts: "Aucun billet publié en français pour le moment.".into(),
                 section: "Blog".into(),
                 empty: "Rien ici pour l'instant.".into(),
                 not_found: "Page introuvable.".into(),
@@ -104,6 +106,7 @@ impl Texts {
             },
             Lang::En => Texts {
                 recent: "Recent posts".into(),
+                no_posts: "No posts in English yet.".into(),
                 section: "Blog".into(),
                 empty: "Nothing here yet.".into(),
                 not_found: "Page not found.".into(),
@@ -117,21 +120,33 @@ impl Texts {
     }
 }
 
+// The feed owns /blog/feed.xml. Keep legacy posts reachable without changing
+// their stored slug, source path or media URLs.
+pub const FEED_SLUG: &str = "feed.xml";
+
+pub fn unit_path(lang: &Lang, kind: &str, slug: &str) -> String {
+    let prefix = crate::lang::prefix(lang);
+    if kind == "blog" && slug == FEED_SLUG {
+        return format!("{prefix}/blog/entry/{slug}");
+    }
+    format!("{prefix}/{kind}/{slug}")
+}
+
 pub struct CardView {
-    pub slug: String,
+    pub path: String,
     pub title: String,
     pub date: String,
     pub iso: String,
     pub tags: Vec<String>,
 }
 
-fn cards(units: Vec<queries::UnitCard>, lang: &Lang) -> Vec<CardView> {
+fn cards(units: Vec<queries::UnitCard>, lang: &Lang, kind: &str) -> Vec<CardView> {
     units
         .into_iter()
         .map(|u| CardView {
             date: nice_date(&u.published_at, lang),
             iso: u.published_at.to_string(),
-            slug: u.slug,
+            path: unit_path(lang, kind, &u.slug),
             title: u.title,
             tags: u.tags,
         })
@@ -152,7 +167,7 @@ pub async fn home(State(state): State<AppState>, lang: PathLang) -> Result<Respo
         HomePage {
             ui: Ui::new(lang, &state),
             t: Texts::for_lang(&lang),
-            posts: cards(posts_raw, &lang),
+            posts: cards(posts_raw, &lang, "blog"),
         }
         .render()?,
     )
@@ -164,7 +179,6 @@ pub async fn home(State(state): State<AppState>, lang: PathLang) -> Result<Respo
 pub struct SectionPage {
     ui: Ui,
     t: Texts,
-    kind: String,
     units: Vec<CardView>,
 }
 
@@ -203,8 +217,7 @@ pub async fn section_list_inner(
         SectionPage {
             ui: Ui::new(lang, &state),
             t: texts,
-            kind: kind.clone(),
-            units: cards(units_raw, &lang),
+            units: cards(units_raw, &lang, &kind),
         }
         .render()?,
     )
@@ -262,7 +275,7 @@ pub async fn unit_page_inner(
     };
     let alt_url = queries::published_exists(&state.pool, kind, &slug, other.as_str())
         .await?
-        .then(|| format!("{}/{kind}/{slug}", crate::lang::prefix(&other)));
+        .then(|| unit_path(&other, kind, &slug));
     let view = UnitView {
         date: nice_date(&u.published_at, &lang),
         iso: u.published_at.to_string(),
@@ -290,6 +303,14 @@ pub async fn blog_unit(
 ) -> Result<Response, ServerError> {
     unit_page_inner(s, "blog", slug, l).await
 }
+
+pub async fn feed_named_post(
+    State(s): State<AppState>,
+    l: PathLang,
+) -> Result<Response, ServerError> {
+    unit_page_inner(s, "blog", FEED_SLUG.into(), l).await
+}
+
 pub async fn docs_unit(
     State(s): State<AppState>,
     Path(slug): Path<String>,
@@ -330,8 +351,7 @@ pub struct SearchQuery {
 }
 
 pub struct HitView {
-    pub kind: String,
-    pub slug: String,
+    pub path: String,
     pub title: String,
     pub date: String,
     pub iso: String,
@@ -360,8 +380,7 @@ pub async fn search_page(
     let hits = hits
         .into_iter()
         .map(|h| HitView {
-            kind: h.kind,
-            slug: h.slug,
+            path: unit_path(&lang, &h.kind, &h.slug),
             title: h.title,
             date: nice_date(&h.published_at, &lang),
             iso: h.published_at.to_string(),
@@ -380,7 +399,7 @@ pub async fn search_page(
 }
 
 pub struct FeedItemView {
-    pub slug: String,
+    pub path: String,
     pub title: String,
     pub published_rfc3339: String,
     pub updated_rfc3339: String,
@@ -415,7 +434,7 @@ pub async fn feed(State(state): State<AppState>, lang: PathLang) -> Result<Respo
     let entries = entries_raw
         .into_iter()
         .map(|e| FeedItemView {
-            slug: e.slug,
+            path: unit_path(&lang, "blog", &e.slug),
             title: e.title,
             published_rfc3339: e
                 .published_at
@@ -503,25 +522,50 @@ mod tests {
         assert_eq!(extract_q("/fr/search").await, None, "missing q stays None");
     }
 
+    fn test_ui(lang: Lang) -> Ui {
+        let other = match lang {
+            Lang::Fr => Lang::En,
+            Lang::En => Lang::Fr,
+        };
+        Ui {
+            lang,
+            prefix: crate::lang::prefix(&lang),
+            lang_code: lang.as_str(),
+            alt_prefix: crate::lang::prefix(&other),
+            alt_lang_code: other.as_str(),
+            asset_base: String::new(), // same-origin: "" per AppState::from_config
+            entry_js: "main.js".into(),
+            entry_css: "main.css".into(),
+            public_origin: "https://phosmachina.example".into(),
+        }
+    }
+
+    #[test]
+    fn home_explains_an_empty_blog_in_the_selected_language() {
+        for (lang, message) in [
+            (Lang::Fr, "Aucun billet publié en français pour le moment."),
+            (Lang::En, "No posts in English yet."),
+        ] {
+            let html = HomePage {
+                ui: test_ui(lang),
+                t: Texts::for_lang(&lang),
+                posts: Vec::new(),
+            }
+            .render()
+            .unwrap();
+            assert!(html.contains(message), "missing empty state: {html}");
+            assert!(!html.contains("<ul>"));
+        }
+    }
+
     /// Docker-free render snapshot (spec §12): fixed data, no DB. The
     /// DB-backed /fr/search?q=vaches behaviour is covered by the #[ignore]d
     /// route test in app.rs.
     #[test]
     fn search_page_renders_form_and_hits() {
-        let ui = Ui {
-            lang: Lang::Fr,
-            prefix: "/fr",
-            lang_code: "fr",
-            alt_prefix: "/en",
-            alt_lang_code: "en",
-            asset_base: String::new(), // same-origin: "" per AppState::from_config
-            entry_js: "main.js".into(),
-            entry_css: "main.css".into(),
-            public_origin: "https://phosmachina.example".into(),
-        };
+        let ui = test_ui(Lang::Fr);
         let hits = vec![HitView {
-            kind: "blog".into(),
-            slug: "fr-post".into(),
+            path: "/fr/blog/fr-post".into(),
             title: "Les vaches courent".into(),
             date: "1 août 2026".into(),
             iso: "2026-08-01".into(),
@@ -552,7 +596,7 @@ mod tests {
             t_feed_title: "Blog".into(),
             feed_updated: "2026-08-21T12:00:00Z".into(),
             entries: vec![FeedItemView {
-                slug: "amp".into(),
+                path: "/fr/blog/amp".into(),
                 title: "A&<>'\"B".into(),
                 published_rfc3339: "2026-08-01T00:00:00Z".into(),
                 updated_rfc3339: "2026-08-02T03:04:05Z".into(),

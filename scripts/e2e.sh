@@ -6,7 +6,9 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUN="/home/michel/.bun/bin/bun"
-DB_URL="postgres://phos:password@localhost:5432/phosmachina_test"
+DB_PORT="${PHOS_E2E_DB_PORT:-5432}"
+[[ "$DB_PORT" =~ ^[0-9]+$ ]] || { echo "Invalid PHOS_E2E_DB_PORT" >&2; exit 2; }
+DB_URL="postgres://phos:password@localhost:$DB_PORT/phosmachina_test"
 PORT=3999
 BASE="http://127.0.0.1:$PORT"
 
@@ -35,7 +37,7 @@ dirempty() { [ -d "$1" ] && [ -z "$(ls -A "$1" 2>/dev/null)" ]; }
 
 # --- fixtures ---------------------------------------------------------------
 "$BUN" "$ROOT/tools/fixture.ts" "$WORK/pic.png" 2000 1000
-mkdir -p "$CONTENT/blog/post-fr/assets" "$CONTENT/blog/bilingue/assets"
+mkdir -p "$CONTENT/blog/post-fr/assets" "$CONTENT/blog/bilingue/assets" "$CONTENT/blog/feed.xml"
 cp "$WORK/pic.png" "$CONTENT/blog/post-fr/assets/pic.png"
 cp "$WORK/pic.png" "$CONTENT/blog/bilingue/assets/pic.png"
 cat > "$CONTENT/blog/post-fr/index.md" <<'EOF'
@@ -65,12 +67,32 @@ date = 2026-08-21
 ![sun](assets/pic.png)
 EOF
 
+# The legacy slug must remain readable alongside the Atom feed.
+cat > "$CONTENT/blog/feed.xml/index.fr.md" <<'EOF'
++++
+title = "Billet du flux"
+date = 2026-08-22
++++
+
+Contenu français du billet.
+EOF
+cat > "$CONTENT/blog/feed.xml/index.en.md" <<'EOF'
++++
+title = "Feed post"
+date = 2026-08-22
++++
+
+English post body.
+EOF
+
 # --- boot --------------------------------------------------------------------
 # Pre-build so a cargo compile can't eat the boot-poll window, then run the
 # binary directly; on boot failure show the server log tail for diagnosis.
 cd "$ROOT"
 cargo build -q -p phos-web || fail "cargo build -p phos-web failed"
+# Check the shutdown log even if the caller normally suppresses info messages.
 DATABASE_URL="$DB_URL" CONTENT_DIR="$CONTENT" MEDIA_DIR="$MEDIA" \
+PUBLIC_ORIGIN="$BASE" RUST_LOG=info \
 KROKI_URL="http://127.0.0.1:1" PHOS_BIND="127.0.0.1:$PORT" PHOS_DEV=1 \
 MEDIA_GEN_BUN="$BUN" MEDIA_GEN_TOOL="$ROOT/tools/media-gen.ts" \
   "$ROOT/target/debug/phos-web" > "$WORK/server.log" 2>&1 &
@@ -86,6 +108,9 @@ ok "server up, healthz 200"
 [ "$(code "$BASE/")" = "302" ] || fail "root not 302"
 curl -sI "$BASE/" | grep -qi '^vary: accept-language' || fail "root missing Vary"
 ok "root 302 + Vary"
+
+"$BUN" "$ROOT/scripts/check-home.ts" "$BASE" || fail "home to article and translation"
+ok "home links, article bodies, translations and Atom feed"
 
 PAGE="$WORK/page.html"
 curl -fsS "$BASE/fr/blog/post-fr" > "$PAGE" || fail "unit page"

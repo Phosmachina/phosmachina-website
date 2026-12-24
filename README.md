@@ -20,6 +20,11 @@ just check && just test         # Docker-free suites (frontend: bun run test in 
 just test-integration           # DB-backed, serialized — requires dev-infra + db-reset first
 ```
 
+`just e2e` exercises the HTTP journey from both home pages through the linked
+posts and translations. It reconciles temporary fixtures against the test
+database. For an isolated PostgreSQL instance, set `PHOS_E2E_DB_PORT` to its
+local port. The script always uses the `phosmachina_test` database.
+
 ## Asynchronous review checks
 
 `just test-frontend` runs the frontend fragments and CSS fingerprint tests.
@@ -115,6 +120,11 @@ content/
     old-post/            # monolingual: one unit, lang from front-matter
       index.md
 ```
+
+The Atom feed lives at `/{lang}/blog/feed.xml`. For a post stored under
+`blog/feed.xml/`, the site emits `/{lang}/blog/entry/feed.xml` as its public
+URL and Atom entry ID. Existing posts keep their source paths, database
+identifiers and media paths. No migration or reingestion is required.
 
 ## Media variants (decision 20)
 
