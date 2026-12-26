@@ -2,10 +2,14 @@
 {% block content %}
 <h1>Phosmachina</h1>
 <p>{{ t.recent }}</p>
+{% if posts.is_empty() %}
+<p>{{ t.no_posts }}</p>
+{% else %}
 <ul>
 {% for post in posts %}
-  <li><a href="{{ ui.prefix }}/blog/{{ post.slug }}">{{ post.title }}</a>
+  <li><a href="{{ post.path }}">{{ post.title }}</a>
       <time datetime="{{ post.iso }}">{{ post.date }}</time></li>
 {% endfor %}
 </ul>
+{% endif %}
 {% endblock %}

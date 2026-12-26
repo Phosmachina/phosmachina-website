@@ -8,7 +8,7 @@
 {% if !q.is_empty() %}
 <ul>
 {% for hit in hits %}
-  <li><a href="{{ ui.prefix }}/{{ hit.kind }}/{{ hit.slug }}">{{ hit.title }}</a>
+  <li><a href="{{ hit.path }}">{{ hit.title }}</a>
       <time datetime="{{ hit.iso }}">{{ hit.date }}</time></li>
 {% else %}
   <li>{{ t.search_none }}</li>

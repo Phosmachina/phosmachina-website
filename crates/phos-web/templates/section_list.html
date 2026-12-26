@@ -3,7 +3,7 @@
 <h1>{{ t.section }}</h1>
 <ul>
 {% for u in units %}
-  <li><a href="{{ ui.prefix }}/{{ kind }}/{{ u.slug }}">{{ u.title }}</a>
+  <li><a href="{{ u.path }}">{{ u.title }}</a>
       <time datetime="{{ u.iso }}">{{ u.date }}</time>
       {% for tag in u.tags %}<span class="tag">{{ tag }}</span>{% endfor %}</li>
 {% else %}
