@@ -1,0 +1,62 @@
+name: Website build gate
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+
+permissions:
+  contents: read
+
+jobs:
+  build-gate:
+    runs-on: phos-site
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "4"
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: phos
+          POSTGRES_PASSWORD: password
+          POSTGRES_DB: phosmachina_test
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U phos -d phosmachina_test"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+    steps:
+      - name: Checkout the exact revision without Node
+        shell: bash
+        env:
+          JOB_TOKEN: ${{ forgejo.token }}
+          CHECKOUT_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          set -euo pipefail
+          token="${FORGEJO_TOKEN:-${GITHUB_TOKEN:-${JOB_TOKEN:?no job token}}}"
+          [[ "$CHECKOUT_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          GIT_TERMINAL_PROMPT=0 \
+            GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=http.extraHeader \
+            GIT_CONFIG_VALUE_0="Authorization: token $token" \
+            GIT_CONFIG_KEY_1=http.followRedirects GIT_CONFIG_VALUE_1=false \
+            git fetch --quiet --depth=1 --no-tags \
+              "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}.git" "$CHECKOUT_SHA"
+          test "$(git rev-parse FETCH_HEAD)" = "$CHECKOUT_SHA"
+          git checkout --quiet --detach FETCH_HEAD
+          git log -1 --format="Testing %H"
+
+      - name: Build and test the site
+        shell: bash
+        run: |
+          unset FORGEJO_TOKEN GITEA_TOKEN GITHUB_TOKEN
+          bash ci/check.sh
+
+      - name: PostgreSQL integration and bilingual HTTP journey
+        shell: bash
+        run: |
+          unset FORGEJO_TOKEN GITEA_TOKEN GITHUB_TOKEN
+          bash ci/check.sh --integration

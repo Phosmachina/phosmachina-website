@@ -23,7 +23,40 @@ just test-integration           # DB-backed, serialized — requires dev-infra +
 `just e2e` exercises the HTTP journey from both home pages through the linked
 posts and translations. It reconciles temporary fixtures against the test
 database. For an isolated PostgreSQL instance, set `PHOS_E2E_DB_PORT` to its
-local port. The script always uses the `phosmachina_test` database.
+local port. The script always uses the `phosmachina_test` database. It accepts
+`BUN` for the executable path and `PHOS_E2E_DB_HOST` for the disposable service
+host (default `localhost`). Set `PHOS_E2E_CHECK_ASSETS=1` after building the
+frontend to verify the two entry URLs served on each homepage.
+
+## Forgejo Actions
+
+The [build gate](.forgejo/workflows/build-gate.yaml) runs on pull requests and
+pushes to `master`. The `phos-site` runner uses the [toolchain image](ci/Dockerfile.runner)
+with Rust, rustfmt, Clippy, Bun, Git and curl. Build it outside the job with
+`docker build -f ci/Dockerfile.runner -t phos-site-runner .`. To reproduce a
+specific toolchain, pass digest references as the `RUST_IMAGE` and `BUN_IMAGE`
+build arguments. The default tags are `rust:1-bookworm` and `oven/bun:1`.
+
+The checkout fetches the PR head or push SHA with the automatic Forgejo job
+token, without storing credentials in Git. The job needs access to the
+repository, Cargo and Bun dependency registries and an isolated PostgreSQL
+service named `postgres`. Forgejo provisions `postgres:16-alpine` for the job,
+with fresh test data and no published port. No repository secrets or Docker
+socket are needed.
+
+- `bash ci/check.sh` builds the frontend first with both Bun lockfiles enforced,
+  requires a non-empty fingerprinted CSS and JS entry, then checks, builds and
+  tests the locked Rust workspace. It checks formatting, reports Clippy warnings
+  and runs the frontend, media and review-script tests.
+- `bash ci/check.sh --integration` migrates the disposable database, runs
+  the PostgreSQL tests serially and exercises the bilingual HTTP journey,
+  translations, Atom, generated media, both homepage assets and shutdown.
+  Run this step only in an isolated job with the service above. The fixtures
+  replace the contents of its test database.
+
+The live Kroki test, production image smoke test and browser checks with
+a separate static origin remain separate qualifications. The gate runs the
+review script tests without dispatching an agent review or publishing a report.
 
 ## Asynchronous review checks
 

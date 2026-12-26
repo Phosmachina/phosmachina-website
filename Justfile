@@ -57,7 +57,7 @@ test-review-checks:
 
 # End-to-end: real server + test DB + temp content/media (needs dev-infra + db-reset)
 e2e:
-    bash scripts/e2e.sh
+    PATH="/home/michel/.bun/bin:$PATH" bash scripts/e2e.sh
 
 # Build the production image (spec §11)
 image:

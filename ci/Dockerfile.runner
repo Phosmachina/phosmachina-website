@@ -1,0 +1,12 @@
+# The runner builds this image separately. Supply digest-pinned references
+# with --build-arg when reproducing a specific toolchain.
+ARG RUST_IMAGE=rust:1-bookworm
+ARG BUN_IMAGE=oven/bun:1
+
+FROM ${BUN_IMAGE} AS bun
+FROM ${RUST_IMAGE}
+COPY --from=bun /usr/local/bin/bun /usr/local/bin/bun
+RUN rustup component add rustfmt clippy \
+    && git --version \
+    && curl --version \
+    && bun --version
